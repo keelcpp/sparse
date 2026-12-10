@@ -1,5 +1,6 @@
 #include <keel/sparse.h>
 
+#include <keel/algo.h>
 #include <keel/arena.h>
 
 namespace keel::sparse {
@@ -404,6 +405,371 @@ SparseMatrix<Dst> cast(const SparseMatrix<Src>& A, Allocator* alloc) {
     return out;
 }
 
+template <typename T>
+Array<i64> nonzero_diags(const SparseMatrix<T>& A, Allocator* alloc) {
+    Array<i64> out(alloc);
+    if (A.rows == 0 || A.cols == 0 || A.values.empty()) return out;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<i64> tmp(scratch.allocator());
+    tmp.reserve(A.values.size());
+    for (usize j = 0; j < A.cols; ++j) {
+        const i64 jc = as<i64>(j);
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            if (!is_zero_elem(A.values[p])) {
+                tmp.push_back(jc - A.row_idx[p]);
+            }
+        }
+    }
+    if (tmp.empty()) return out;
+
+    keel::sort(tmp.data(), tmp.size());
+    out.reserve(tmp.size());
+    i64 prev = tmp[0];
+    out.push_back(prev);
+    for (usize k = 1; k < tmp.size(); ++k) {
+        if (tmp[k] != prev) {
+            prev = tmp[k];
+            out.push_back(prev);
+        }
+    }
+    return out;
+}
+
+template <typename T>
+void extract_diags(
+    const SparseMatrix<T>& A, ArrayRef<i64> diags, T* B_col_major, usize b_rows, Allocator* alloc) {
+    if (B_col_major == nullptr || b_rows == 0 || diags.empty()) return;
+    const usize nd = diags.size();
+    for (usize dc = 0; dc < nd; ++dc) {
+        T* bcol = B_col_major + dc * b_rows;
+        for (usize r = 0; r < b_rows; ++r) bcol[r] = T(0);
+    }
+    if (A.rows == 0 || A.cols == 0 || A.values.empty()) return;
+
+    struct DiagSlot {
+        i64 d;
+        usize col;
+    };
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<DiagSlot> d_slots(scratch.allocator());
+    d_slots.reserve(nd);
+    for (usize dc = 0; dc < nd; ++dc) {
+        d_slots.push_back(DiagSlot{diags[dc], dc});
+    }
+    keel::sort(d_slots.data(), nd, [](const DiagSlot& a, const DiagSlot& b) { return a.d < b.d; });
+    const ArrayRef<DiagSlot> d_ref(d_slots.data(), nd);
+
+    for (usize j = 0; j < A.cols; ++j) {
+        const i64 jc = as<i64>(j);
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            if (is_zero_elem(A.values[p])) continue;
+            const i64 r = A.row_idx[p];
+            const usize rb = (A.rows >= A.cols) ? j : as<usize>(r);
+            if (rb >= b_rows) continue;
+            const i64 d = jc - r;
+            usize pos = keel::lower_bound(d_ref, d, [](const DiagSlot& s, i64 key) { return s.d < key; });
+            while (pos < nd && d_slots[pos].d == d) {
+                B_col_major[rb + d_slots[pos].col * b_rows] = A.values[p];
+                ++pos;
+            }
+        }
+    }
+}
+
+template <typename T>
+Result<SparseMatrix<T>> replace_diags(
+    const SparseMatrix<T>& A, const T* B_col_major, usize bm, usize bn, ArrayRef<i64> diags,
+    Allocator* alloc) {
+    if (bn != diags.size() || (bm > 0 && bn > 0 && B_col_major == nullptr)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (diags.empty() || A.rows == 0 || A.cols == 0) {
+        SparseMatrix<T> out(alloc);
+        out.rows = A.rows;
+        out.cols = A.cols;
+        out.col_ptr = A.col_ptr.clone(alloc);
+        out.row_idx = A.row_idx.clone(alloc);
+        out.values = A.values.clone(alloc);
+        return out;
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    auto d_res = from_diags<T>(B_col_major, bm, bn, diags, A.rows, A.cols, salloc);
+    if (!d_res.is_ok()) return d_res.error();
+    const SparseMatrix<T>& D = *d_res;
+
+    Array<i64> sorted_d(diags, salloc);
+    keel::sort(sorted_d.data(), sorted_d.size());
+    const ArrayRef<i64> sd_ref(sorted_d.data(), sorted_d.size());
+
+    SparseMatrix<T> out(A.rows, A.cols, alloc);
+    out.row_idx.reserve(A.values.size() + D.values.size());
+    out.values.reserve(A.values.size() + D.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < A.cols; ++j) {
+        const i64 jc = as<i64>(j);
+        usize pa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        usize pd = as<usize>(D.col_ptr[j]);
+        const usize ed = as<usize>(D.col_ptr[j + 1]);
+
+        auto skip_a = [&]() {
+            while (pa < ea) {
+                if (is_zero_elem(A.values[pa]) ||
+                    keel::binary_search(sd_ref, jc - A.row_idx[pa])) {
+                    ++pa;
+                } else {
+                    break;
+                }
+            }
+        };
+
+        skip_a();
+        while (pa < ea && pd < ed) {
+            const i64 ra = A.row_idx[pa];
+            const i64 rd = D.row_idx[pd];
+            if (ra < rd) {
+                out.row_idx.push_back(ra);
+                out.values.push_back(A.values[pa++]);
+                skip_a();
+            } else if (rd < ra) {
+                out.row_idx.push_back(rd);
+                out.values.push_back(D.values[pd++]);
+            } else {
+                out.row_idx.push_back(rd);
+                out.values.push_back(D.values[pd++]);
+                ++pa;
+                skip_a();
+            }
+        }
+        while (pa < ea) {
+            out.row_idx.push_back(A.row_idx[pa]);
+            out.values.push_back(A.values[pa++]);
+            skip_a();
+        }
+        while (pd < ed) {
+            out.row_idx.push_back(D.row_idx[pd]);
+            out.values.push_back(D.values[pd++]);
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> diag_from_vec(usize vec_len, const T* vals, i64 k, Allocator* alloc) {
+    const usize col_off = (k > 0) ? as<usize>(k) : usize(0);
+    const usize row_off = (k < 0) ? as<usize>(-k) : usize(0);
+    const usize m = vec_len + col_off + row_off;
+    SparseMatrix<T> out(m, m, alloc);
+    if (vec_len == 0 || vals == nullptr) return out;
+
+    out.row_idx.reserve(vec_len);
+    out.values.reserve(vec_len);
+    for (usize idx = 0; idx < vec_len; ++idx) {
+        const usize col = idx + col_off;
+        out.col_ptr[col] = as<i64>(out.values.size());
+        const T v = normalize_elem(vals[idx]);
+        if (!is_zero_elem(v)) {
+            out.row_idx.push_back(as<i64>(idx + row_off));
+            out.values.push_back(v);
+        }
+    }
+    for (usize j = vec_len + col_off; j <= m; ++j) {
+        out.col_ptr[j] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> diag_from_sparse_vec(const SparseMatrix<T>& A, i64 k, Allocator* alloc) {
+    if (A.rows == 0 && A.cols == 0) {
+        return SparseMatrix<T>(0, 0, alloc);
+    }
+    if (A.rows > 1 && A.cols > 1) {
+        return SparseMatrix<T>(0, 0, alloc);
+    }
+    const usize vec_len = (A.rows == 1) ? A.cols : A.rows;
+    const usize col_off = (k > 0) ? as<usize>(k) : usize(0);
+    const usize row_off = (k < 0) ? as<usize>(-k) : usize(0);
+    const usize m = vec_len + col_off + row_off;
+    SparseMatrix<T> out(m, m, alloc);
+    if (vec_len == 0 || A.values.empty()) return out;
+
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+
+    if (A.rows == 1) {
+        for (usize j = 0; j < vec_len; ++j) {
+            const usize dst_col = j + col_off;
+            out.col_ptr[dst_col] = as<i64>(out.values.size());
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                const T v = normalize_elem(A.values[p]);
+                if (!is_zero_elem(v)) {
+                    out.row_idx.push_back(as<i64>(j + row_off));
+                    out.values.push_back(v);
+                }
+            }
+        }
+        for (usize j = vec_len + col_off; j <= m; ++j) {
+            out.col_ptr[j] = as<i64>(out.values.size());
+        }
+    } else {
+        usize cur_col = 0;
+        const usize sa = as<usize>(A.col_ptr[0]);
+        const usize ea = as<usize>(A.col_ptr[1]);
+        for (usize p = sa; p < ea; ++p) {
+            const T v = normalize_elem(A.values[p]);
+            if (is_zero_elem(v)) continue;
+            const usize idx = as<usize>(A.row_idx[p]);
+            const usize dst_col = idx + col_off;
+            while (cur_col <= dst_col) {
+                out.col_ptr[cur_col++] = as<i64>(out.values.size());
+            }
+            out.row_idx.push_back(as<i64>(idx + row_off));
+            out.values.push_back(v);
+        }
+        while (cur_col <= m) {
+            out.col_ptr[cur_col++] = as<i64>(out.values.size());
+        }
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> diag_extract(const SparseMatrix<T>& A, i64 k, Allocator* alloc) {
+    if (A.rows == 0 && A.cols == 0) {
+        return SparseMatrix<T>(0, 0, alloc);
+    }
+    usize len = 0;
+    if (k >= 0) {
+        const usize uk = as<usize>(k);
+        len = (uk < A.cols) ? keel::min(A.rows, A.cols - uk) : usize(0);
+    } else {
+        const usize uk = as<usize>(-k);
+        len = (uk < A.rows) ? keel::min(A.rows - uk, A.cols) : usize(0);
+    }
+
+    SparseMatrix<T> out(len, 1, alloc);
+    if (len == 0 || A.values.empty()) return out;
+
+    const usize col_off = (k > 0) ? as<usize>(k) : usize(0);
+    const usize row_off = (k < 0) ? as<usize>(-k) : usize(0);
+    out.col_ptr[0] = i64(0);
+    for (usize idx = 0; idx < len; ++idx) {
+        const i64 rr = as<i64>(idx + row_off);
+        const usize cc = idx + col_off;
+        const usize sa = as<usize>(A.col_ptr[cc]);
+        const usize ea = as<usize>(A.col_ptr[cc + 1]);
+        if (sa < ea) {
+            const ArrayRef<i64> col_rows(A.row_idx.data() + sa, ea - sa);
+            const usize off = keel::lower_bound(col_rows, rr);
+            if (off < col_rows.size() && col_rows[off] == rr) {
+                const T v = normalize_elem(A.values[sa + off]);
+                if (!is_zero_elem(v)) {
+                    out.row_idx.push_back(as<i64>(idx));
+                    out.values.push_back(v);
+                }
+            }
+        }
+    }
+    out.col_ptr[1] = as<i64>(out.values.size());
+    return out;
+}
+
+template <typename Dst, typename Src>
+Result<SparseMatrix<Dst>> replace_nz_values(
+    const SparseMatrix<Src>& pattern, ArrayRef<Dst> nz_vals, Allocator* alloc) {
+    usize nnz_expected = 0;
+    for (usize p = 0; p < pattern.values.size(); ++p) {
+        if (!is_zero_elem(pattern.values[p])) ++nnz_expected;
+    }
+    if (nz_vals.size() != nnz_expected) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    SparseMatrix<Dst> out(pattern.rows, pattern.cols, alloc);
+    out.row_idx.reserve(nnz_expected);
+    out.values.reserve(nnz_expected);
+    out.col_ptr[0] = i64(0);
+
+    usize k = 0;
+    for (usize j = 0; j < pattern.cols; ++j) {
+        const usize sa = as<usize>(pattern.col_ptr[j]);
+        const usize ea = as<usize>(pattern.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            if (!is_zero_elem(pattern.values[p])) {
+                const Dst v = normalize_elem(nz_vals[k++]);
+                if (!is_zero_elem(v)) {
+                    out.row_idx.push_back(pattern.row_idx[p]);
+                    out.values.push_back(v);
+                }
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+SparseMatrix<f64> accum_div_counts(
+    const SparseMatrix<f64>& sum_mat, const SparseMatrix<f64>& count_mat, Allocator* alloc) {
+    if (sum_mat.rows != count_mat.rows || sum_mat.cols != count_mat.cols) {
+        return SparseMatrix<f64>(sum_mat.rows, sum_mat.cols, alloc);
+    }
+    SparseMatrix<f64> out(sum_mat.rows, sum_mat.cols, alloc);
+    out.row_idx.reserve(sum_mat.values.size());
+    out.values.reserve(sum_mat.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < sum_mat.cols; ++j) {
+        usize ps = as<usize>(sum_mat.col_ptr[j]);
+        const usize es = as<usize>(sum_mat.col_ptr[j + 1]);
+        usize pc = as<usize>(count_mat.col_ptr[j]);
+        const usize ec = as<usize>(count_mat.col_ptr[j + 1]);
+        while (ps < es && pc < ec) {
+            const i64 rs = sum_mat.row_idx[ps];
+            const i64 rc = count_mat.row_idx[pc];
+            if (rs == rc) {
+                const f64 cnt = count_mat.values[pc];
+                const f64 v = (cnt != 0.0) ? (sum_mat.values[ps] / cnt) : sum_mat.values[ps];
+                if (!is_zero_elem(v)) {
+                    out.row_idx.push_back(rs);
+                    out.values.push_back(v);
+                }
+                ++ps;
+                ++pc;
+            } else if (rs < rc) {
+                if (!is_zero_elem(sum_mat.values[ps])) {
+                    out.row_idx.push_back(rs);
+                    out.values.push_back(sum_mat.values[ps]);
+                }
+                ++ps;
+            } else {
+                ++pc;
+            }
+        }
+        while (ps < es) {
+            if (!is_zero_elem(sum_mat.values[ps])) {
+                out.row_idx.push_back(sum_mat.row_idx[ps]);
+                out.values.push_back(sum_mat.values[ps]);
+            }
+            ++ps;
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
 #define KEEL_SPARSE_INST_CORE(T) \
     template Result<SparseMatrix<T>> from_triplets<T>(usize, usize, ArrayRef<i64>, ArrayRef<i64>, ArrayRef<T>, bool, Allocator*); \
     template Result<SparseMatrix<T>> from_csc<T>(usize, usize, ArrayRef<i64>, ArrayRef<i64>, ArrayRef<T>, bool, Allocator*); \
@@ -412,7 +778,13 @@ SparseMatrix<Dst> cast(const SparseMatrix<Src>& A, Allocator* alloc) {
     template SparseMatrix<T> eye<T>(usize, usize, Allocator*); \
     template SparseMatrix<f64> ones_pattern<T>(const SparseMatrix<T>&, Allocator*); \
     template Result<SparseMatrix<T>> from_diags<T>(const T*, usize, usize, ArrayRef<i64>, usize, usize, Allocator*); \
-    template void find_triplets<T>(const SparseMatrix<T>&, Array<i64>&, Array<i64>&, Array<T>&)
+    template void find_triplets<T>(const SparseMatrix<T>&, Array<i64>&, Array<i64>&, Array<T>&); \
+    template Array<i64> nonzero_diags<T>(const SparseMatrix<T>&, Allocator*); \
+    template void extract_diags<T>(const SparseMatrix<T>&, ArrayRef<i64>, T*, usize, Allocator*); \
+    template Result<SparseMatrix<T>> replace_diags<T>(const SparseMatrix<T>&, const T*, usize, usize, ArrayRef<i64>, Allocator*); \
+    template SparseMatrix<T> diag_from_vec<T>(usize, const T*, i64, Allocator*); \
+    template SparseMatrix<T> diag_from_sparse_vec<T>(const SparseMatrix<T>&, i64, Allocator*); \
+    template SparseMatrix<T> diag_extract<T>(const SparseMatrix<T>&, i64, Allocator*)
 
 KEEL_SPARSE_INST_CORE(f64);
 KEEL_SPARSE_INST_CORE(c64);
@@ -428,5 +800,15 @@ template SparseMatrix<c64> cast<c64, u8>(const SparseMatrix<u8>&, Allocator*);
 template SparseMatrix<u8>  cast<u8, f64>(const SparseMatrix<f64>&, Allocator*);
 template SparseMatrix<u8>  cast<u8, c64>(const SparseMatrix<c64>&, Allocator*);
 template SparseMatrix<u8>  cast<u8, u8>(const SparseMatrix<u8>&, Allocator*);
+
+template Result<SparseMatrix<f64>> replace_nz_values<f64, f64>(const SparseMatrix<f64>&, ArrayRef<f64>, Allocator*);
+template Result<SparseMatrix<f64>> replace_nz_values<f64, c64>(const SparseMatrix<c64>&, ArrayRef<f64>, Allocator*);
+template Result<SparseMatrix<f64>> replace_nz_values<f64, u8>(const SparseMatrix<u8>&, ArrayRef<f64>, Allocator*);
+template Result<SparseMatrix<c64>> replace_nz_values<c64, f64>(const SparseMatrix<f64>&, ArrayRef<c64>, Allocator*);
+template Result<SparseMatrix<c64>> replace_nz_values<c64, c64>(const SparseMatrix<c64>&, ArrayRef<c64>, Allocator*);
+template Result<SparseMatrix<c64>> replace_nz_values<c64, u8>(const SparseMatrix<u8>&, ArrayRef<c64>, Allocator*);
+template Result<SparseMatrix<u8>>  replace_nz_values<u8, f64>(const SparseMatrix<f64>&, ArrayRef<u8>, Allocator*);
+template Result<SparseMatrix<u8>>  replace_nz_values<u8, c64>(const SparseMatrix<c64>&, ArrayRef<u8>, Allocator*);
+template Result<SparseMatrix<u8>>  replace_nz_values<u8, u8>(const SparseMatrix<u8>&, ArrayRef<u8>, Allocator*);
 
 } // namespace keel::sparse

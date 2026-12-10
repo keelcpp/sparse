@@ -56,6 +56,51 @@ template <typename T>
 }
 
 template <typename T>
+SparseMatrix<T> clone_sparse_with_alloc(const SparseMatrix<T>& A, Allocator* alloc) {
+    SparseMatrix<T> out(alloc);
+    out.rows = A.rows;
+    out.cols = A.cols;
+    out.col_ptr = A.col_ptr.clone(alloc);
+    out.row_idx = A.row_idx.clone(alloc);
+    out.values = A.values.clone(alloc);
+    return out;
+}
+
+template <typename T>
+[[nodiscard]] f64 real_part_val(const T& v) noexcept {
+    if constexpr (IsSame<T, c64>) return v.real();
+    else if constexpr (IsSame<T, u8>) return (v != u8(0)) ? 1.0 : 0.0;
+    else return v;
+}
+
+template <typename T>
+[[nodiscard]] f64 imag_part_val(const T& v) noexcept {
+    if constexpr (IsSame<T, c64>) return v.imag();
+    else { (void)v; return 0.0; }
+}
+
+template <typename T>
+[[nodiscard]] f64 abs_part_val(const T& v) noexcept {
+    if constexpr (IsSame<T, u8>) return (v != u8(0)) ? 1.0 : 0.0;
+    else return keel::abs(v);
+}
+
+[[nodiscard]] bool eval_cmp_op(f64 x, f64 y, CmpOp op) noexcept {
+    switch (op) {
+    case CmpOp::Eq: return x == y;
+    case CmpOp::Ne: return x != y;
+    case CmpOp::Lt: return x < y;
+    case CmpOp::Le: return x <= y;
+    case CmpOp::Gt: return x > y;
+    case CmpOp::Ge: return x >= y;
+    case CmpOp::And: return (x != 0.0) && (y != 0.0);
+    case CmpOp::Or: return (x != 0.0) || (y != 0.0);
+    case CmpOp::Xor: return (x != 0.0) != (y != 0.0);
+    }
+    return false;
+}
+
+template <typename T>
 void sort_col_idx_val(i64* rows, T* vals, usize len) noexcept {
     if (len <= 1) return;
     for (usize gap = len / 2; gap > 0; gap /= 2) {
@@ -464,22 +509,820 @@ Result<SparseMatrix<T>> spgemm(
     return C;
 }
 
+template <typename T>
+Result<SparseMatrix<T>> ewise_mul_dense_broadcast(
+    const SparseMatrix<T>& A, const T* B, usize bm, usize bn, usize ld, Allocator* alloc) {
+    const usize sm = A.rows;
+    const usize sn = A.cols;
+    if ((sm != bm && sm != 1 && bm != 1) || (sn != bn && sn != 1 && bn != 1)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (bm > 0 && bn > 0 && (B == nullptr || ld < bm)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize om = (sm == 0 || bm == 0) ? usize(0) : keel::max(sm, bm);
+    const usize on = (sn == 0 || bn == 0) ? usize(0) : keel::max(sn, bn);
+    if (om == 0 || on == 0) {
+        return SparseMatrix<T>(om, on, alloc);
+    }
+    if (sm == bm && sn == bn) {
+        return ewise_mul_dense(A, B, bm, bn, ld, alloc);
+    }
+
+    SparseMatrix<T> out(om, on, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < on; ++j) {
+        const usize sj = (sn == 1) ? usize(0) : j;
+        const usize fj = (bn == 1) ? usize(0) : j;
+        const T* bcol = B + fj * ld;
+        const usize sa = as<usize>(A.col_ptr[sj]);
+        const usize ea = as<usize>(A.col_ptr[sj + 1]);
+
+        if constexpr (IsSame<T, u8>) {
+            if (sm == 1) {
+                const bool has_a = (sa < ea && A.values[sa] != u8(0));
+                if (has_a) {
+                    for (usize i = 0; i < om; ++i) {
+                        const usize fi = (bm == 1) ? usize(0) : i;
+                        if (bcol[fi] != u8(0)) {
+                            out.row_idx.push_back(as<i64>(i));
+                            out.values.push_back(u8(1));
+                        }
+                    }
+                }
+            } else {
+                for (usize p = sa; p < ea; ++p) {
+                    const i64 r = A.row_idx[p];
+                    const usize fi = (bm == 1) ? usize(0) : as<usize>(r);
+                    if (A.values[p] != u8(0) && bcol[fi] != u8(0)) {
+                        out.row_idx.push_back(r);
+                        out.values.push_back(u8(1));
+                    }
+                }
+            }
+        } else {
+            if (sm == 1) {
+                const T sv = (sa < ea) ? A.values[sa] : T(0);
+                if (is_zero_val(sv)) {
+                    for (usize i = 0; i < om; ++i) {
+                        const usize fi = (bm == 1) ? usize(0) : i;
+                        const T bv = bcol[fi];
+                        if (!val_is_finite(bv)) {
+                            out.row_idx.push_back(as<i64>(i));
+                            out.values.push_back(T(0) * bv);
+                        }
+                    }
+                } else {
+                    for (usize i = 0; i < om; ++i) {
+                        const usize fi = (bm == 1) ? usize(0) : i;
+                        const T prod = sv * bcol[fi];
+                        if (!is_zero_val(prod)) {
+                            out.row_idx.push_back(as<i64>(i));
+                            out.values.push_back(prod);
+                        }
+                    }
+                }
+            } else if (bm == 1) {
+                const T bv = bcol[0];
+                if (!val_is_finite(bv)) {
+                    usize pa = sa;
+                    for (usize i = 0; i < om; ++i) {
+                        const i64 ri = as<i64>(i);
+                        const T av = (pa < ea && A.row_idx[pa] == ri) ? A.values[pa++] : T(0);
+                        const T prod = av * bv;
+                        if (!is_zero_val(prod)) {
+                            out.row_idx.push_back(ri);
+                            out.values.push_back(prod);
+                        }
+                    }
+                } else if (!is_zero_val(bv)) {
+                    for (usize p = sa; p < ea; ++p) {
+                        const T prod = A.values[p] * bv;
+                        if (!is_zero_val(prod)) {
+                            out.row_idx.push_back(A.row_idx[p]);
+                            out.values.push_back(prod);
+                        }
+                    }
+                }
+            } else {
+                usize pa = sa;
+                for (usize i = 0; i < om; ++i) {
+                    const i64 ri = as<i64>(i);
+                    const T bv = bcol[i];
+                    if (pa < ea && A.row_idx[pa] == ri) {
+                        const T prod = A.values[pa++] * bv;
+                        if (!is_zero_val(prod)) {
+                            out.row_idx.push_back(ri);
+                            out.values.push_back(prod);
+                        }
+                    } else if (!val_is_finite(bv)) {
+                        out.row_idx.push_back(ri);
+                        out.values.push_back(T(0) * bv);
+                    }
+                }
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> flip(const SparseMatrix<T>& A, i32 axis, Allocator* alloc) {
+    if ((axis != 0 && axis != 1) || (axis == 0 && A.rows <= 1) || (axis == 1 && A.cols <= 1) ||
+        A.values.empty()) {
+        return clone_sparse_with_alloc(A, alloc);
+    }
+
+    SparseMatrix<T> out(A.rows, A.cols, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    if (axis == 0) {
+        const i64 mr1 = as<i64>(A.rows - 1);
+        for (usize j = 0; j < A.cols; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = ea; p-- > sa;) {
+                if (!is_zero_val(A.values[p])) {
+                    out.row_idx.push_back(mr1 - A.row_idx[p]);
+                    out.values.push_back(A.values[p]);
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+    } else {
+        for (usize j = 0; j < A.cols; ++j) {
+            const usize src_j = A.cols - 1 - j;
+            const usize sa = as<usize>(A.col_ptr[src_j]);
+            const usize ea = as<usize>(A.col_ptr[src_j + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                if (!is_zero_val(A.values[p])) {
+                    out.row_idx.push_back(A.row_idx[p]);
+                    out.values.push_back(A.values[p]);
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> rot90(const SparseMatrix<T>& A, i32 k_mod, Allocator* alloc) {
+    i32 km = k_mod % 4;
+    if (km < 0) km += 4;
+    if (km == 0) return clone_sparse_with_alloc(A, alloc);
+
+    const usize m = A.rows;
+    const usize n = A.cols;
+    if (km == 2) {
+        SparseMatrix<T> out(m, n, alloc);
+        if (A.values.empty()) return out;
+        out.row_idx.reserve(A.values.size());
+        out.values.reserve(A.values.size());
+        out.col_ptr[0] = i64(0);
+        const i64 mr1 = as<i64>(m - 1);
+        for (usize j = 0; j < n; ++j) {
+            const usize src_j = n - 1 - j;
+            const usize sa = as<usize>(A.col_ptr[src_j]);
+            const usize ea = as<usize>(A.col_ptr[src_j + 1]);
+            for (usize p = ea; p-- > sa;) {
+                if (!is_zero_val(A.values[p])) {
+                    out.row_idx.push_back(mr1 - A.row_idx[p]);
+                    out.values.push_back(A.values[p]);
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+        return out;
+    }
+
+    SparseMatrix<T> out(n, m, alloc);
+    const usize nnz = A.values.size();
+    if (nnz == 0 || m == 0 || n == 0) return out;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<i64> counts(m, i64(0), salloc);
+    usize valid_nnz = 0;
+    for (usize p = 0; p < nnz; ++p) {
+        if (!is_zero_val(A.values[p])) {
+            const usize r = as<usize>(A.row_idx[p]);
+            const usize out_col = (km == 1) ? r : (m - 1 - r);
+            ++counts[out_col];
+            ++valid_nnz;
+        }
+    }
+    out.col_ptr[0] = i64(0);
+    for (usize i = 0; i < m; ++i) {
+        out.col_ptr[i + 1] = out.col_ptr[i] + counts[i];
+    }
+
+    Array<i64> cursor(m, i64(0), salloc);
+    for (usize i = 0; i < m; ++i) cursor[i] = out.col_ptr[i];
+
+    out.row_idx.resize(valid_nnz);
+    out.values.resize(valid_nnz);
+
+    if (km == 1) {
+        for (usize c = n; c-- > 0;) {
+            const i64 out_row = as<i64>(n - 1 - c);
+            const usize sa = as<usize>(A.col_ptr[c]);
+            const usize ea = as<usize>(A.col_ptr[c + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                if (!is_zero_val(A.values[p])) {
+                    const usize out_col = as<usize>(A.row_idx[p]);
+                    const usize dst = as<usize>(cursor[out_col]++);
+                    out.row_idx[dst] = out_row;
+                    out.values[dst] = A.values[p];
+                }
+            }
+        }
+    } else {
+        for (usize c = 0; c < n; ++c) {
+            const i64 out_row = as<i64>(c);
+            const usize sa = as<usize>(A.col_ptr[c]);
+            const usize ea = as<usize>(A.col_ptr[c + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                if (!is_zero_val(A.values[p])) {
+                    const usize out_col = m - 1 - as<usize>(A.row_idx[p]);
+                    const usize dst = as<usize>(cursor[out_col]++);
+                    out.row_idx[dst] = out_row;
+                    out.values[dst] = A.values[p];
+                }
+            }
+        }
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> repmat(const SparseMatrix<T>& A, usize tm, usize tn, Allocator* alloc) {
+    const usize out_m = A.rows * tm;
+    const usize out_n = A.cols * tn;
+    SparseMatrix<T> out(out_m, out_n, alloc);
+    if (tm == 0 || tn == 0 || A.rows == 0 || A.cols == 0 || A.values.empty()) {
+        return out;
+    }
+
+    const usize tot = A.values.size() * tm * tn;
+    out.row_idx.reserve(tot);
+    out.values.reserve(tot);
+    out.col_ptr[0] = i64(0);
+
+    for (usize tj = 0; tj < tn; ++tj) {
+        for (usize j = 0; j < A.cols; ++j) {
+            const usize col_out = tj * A.cols + j;
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize ti = 0; ti < tm; ++ti) {
+                const i64 r_off = as<i64>(ti * A.rows);
+                for (usize p = sa; p < ea; ++p) {
+                    if (!is_zero_val(A.values[p])) {
+                        out.row_idx.push_back(A.row_idx[p] + r_off);
+                        out.values.push_back(A.values[p]);
+                    }
+                }
+            }
+            out.col_ptr[col_out + 1] = as<i64>(out.values.size());
+        }
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> circshift(const SparseMatrix<T>& A, i64 k_row, i64 k_col, Allocator* alloc) {
+    const usize m = A.rows;
+    const usize n = A.cols;
+    if (m == 0 || n == 0 || A.values.empty()) {
+        return clone_sparse_with_alloc(A, alloc);
+    }
+
+    auto wrap = [](i64 k, usize dim) noexcept -> i64 {
+        const i64 sd = as<i64>(dim);
+        return ((k % sd) + sd) % sd;
+    };
+    const i64 sr = wrap(k_row, m);
+    const i64 sc = wrap(k_col, n);
+    if (sr == 0 && sc == 0) {
+        return clone_sparse_with_alloc(A, alloc);
+    }
+
+    SparseMatrix<T> out(m, n, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    const i64 sm = as<i64>(m);
+    const i64 split_r = sm - sr;
+    const usize sc_u = as<usize>(sc);
+    for (usize jc = 0; jc < n; ++jc) {
+        const usize src_j = (jc + n - sc_u) % n;
+        const usize sa = as<usize>(A.col_ptr[src_j]);
+        const usize ea = as<usize>(A.col_ptr[src_j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            if (A.row_idx[p] >= split_r && !is_zero_val(A.values[p])) {
+                out.row_idx.push_back(A.row_idx[p] - split_r);
+                out.values.push_back(A.values[p]);
+            }
+        }
+        for (usize p = sa; p < ea; ++p) {
+            if (A.row_idx[p] < split_r && !is_zero_val(A.values[p])) {
+                out.row_idx.push_back(A.row_idx[p] + sr);
+                out.values.push_back(A.values[p]);
+            }
+        }
+        out.col_ptr[jc + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> repelem(
+    const SparseMatrix<T>& A, ArrayRef<usize> row_map, ArrayRef<usize> col_map, Allocator* alloc) {
+    const usize out_r = row_map.size();
+    const usize out_c = col_map.size();
+    SparseMatrix<T> out(out_r, out_c, alloc);
+    if (out_r == 0 || out_c == 0 || A.rows == 0 || A.cols == 0 || A.values.empty()) {
+        return out;
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<usize> r_start(A.rows + 1, usize(0), salloc);
+    for (usize i = 0; i < out_r; ++i) {
+        if (row_map[i] < A.rows) ++r_start[row_map[i] + 1];
+    }
+    for (usize r = 0; r < A.rows; ++r) r_start[r + 1] += r_start[r];
+
+    Array<usize> r_cursor(A.rows, usize(0), salloc);
+    for (usize r = 0; r < A.rows; ++r) r_cursor[r] = r_start[r];
+
+    Array<i64> dst_rows(out_r, i64(0), salloc);
+    bool row_map_mono = true;
+    for (usize i = 0; i < out_r; ++i) {
+        if (i > 0 && row_map[i] < row_map[i - 1]) row_map_mono = false;
+        if (row_map[i] < A.rows) {
+            dst_rows[r_cursor[row_map[i]]++] = as<i64>(i);
+        }
+    }
+
+    out.col_ptr[0] = i64(0);
+    for (usize jc = 0; jc < out_c; ++jc) {
+        const usize src_c = col_map[jc];
+        if (src_c < A.cols) {
+            const usize col_start = out.values.size();
+            const usize sa = as<usize>(A.col_ptr[src_c]);
+            const usize ea = as<usize>(A.col_ptr[src_c + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                if (is_zero_val(A.values[p])) continue;
+                const usize r = as<usize>(A.row_idx[p]);
+                const usize d_beg = r_start[r];
+                const usize d_end = r_start[r + 1];
+                for (usize q = d_beg; q < d_end; ++q) {
+                    out.row_idx.push_back(dst_rows[q]);
+                    out.values.push_back(A.values[p]);
+                }
+            }
+            if (!row_map_mono) {
+                sort_col_idx_val(
+                    out.row_idx.data() + col_start, out.values.data() + col_start,
+                    out.values.size() - col_start);
+            }
+        }
+        out.col_ptr[jc + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<f64> unary_map_real(const SparseMatrix<T>& A, UnaryOp op, Allocator* alloc) {
+    SparseMatrix<f64> out(A.rows, A.cols, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < A.cols; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const T& v = A.values[p];
+            f64 res = 0.0;
+            switch (op) {
+            case UnaryOp::Abs: res = abs_part_val(v); break;
+            case UnaryOp::Real:
+            case UnaryOp::Conj: res = real_part_val(v); break;
+            case UnaryOp::Imag: res = imag_part_val(v); break;
+            case UnaryOp::Sin: res = keel::sin(real_part_val(v)); break;
+            case UnaryOp::Tan: res = keel::tan(real_part_val(v)); break;
+            case UnaryOp::Sign: {
+                const f64 d = real_part_val(v);
+                res = keel::is_nan(d) ? d : (d > 0.0 ? 1.0 : (d < 0.0 ? -1.0 : 0.0));
+                break;
+            }
+            case UnaryOp::Floor: res = keel::floor(real_part_val(v)); break;
+            case UnaryOp::Ceil: res = keel::ceil(real_part_val(v)); break;
+            case UnaryOp::Round: res = keel::round(real_part_val(v)); break;
+            case UnaryOp::Fix: res = keel::trunc(real_part_val(v)); break;
+            case UnaryOp::Sqrt: res = keel::sqrt(real_part_val(v)); break;
+            }
+            if (res != 0.0) {
+                out.row_idx.push_back(A.row_idx[p]);
+                out.values.push_back(res);
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> unary_map(const SparseMatrix<T>& A, UnaryOp op, Allocator* alloc) {
+    SparseMatrix<T> out(A.rows, A.cols, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < A.cols; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const T v = A.values[p];
+            T res = T(0);
+            if constexpr (IsSame<T, c64>) {
+                switch (op) {
+                case UnaryOp::Abs: res = c64(keel::abs(v), 0.0); break;
+                case UnaryOp::Real: res = c64(v.real(), 0.0); break;
+                case UnaryOp::Imag: res = c64(v.imag(), 0.0); break;
+                case UnaryOp::Conj: res = keel::conj(v); break;
+                case UnaryOp::Sin: res = keel::sin(v); break;
+                case UnaryOp::Tan: res = keel::tan(v); break;
+                case UnaryOp::Sign: {
+                    const f64 m = keel::abs(v);
+                    res = (m == 0.0) ? c64(0.0, 0.0) : (v / m);
+                    break;
+                }
+                case UnaryOp::Floor: res = c64(keel::floor(v.real()), keel::floor(v.imag())); break;
+                case UnaryOp::Ceil: res = c64(keel::ceil(v.real()), keel::ceil(v.imag())); break;
+                case UnaryOp::Round: res = c64(keel::round(v.real()), keel::round(v.imag())); break;
+                case UnaryOp::Fix: res = c64(keel::trunc(v.real()), keel::trunc(v.imag())); break;
+                case UnaryOp::Sqrt: res = keel::sqrt(v); break;
+                }
+            } else {
+                switch (op) {
+                case UnaryOp::Abs: res = keel::abs(v); break;
+                case UnaryOp::Real:
+                case UnaryOp::Conj: res = v; break;
+                case UnaryOp::Imag: res = 0.0; break;
+                case UnaryOp::Sin: res = keel::sin(v); break;
+                case UnaryOp::Tan: res = keel::tan(v); break;
+                case UnaryOp::Sign:
+                    res = keel::is_nan(v) ? v : (v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0));
+                    break;
+                case UnaryOp::Floor: res = keel::floor(v); break;
+                case UnaryOp::Ceil: res = keel::ceil(v); break;
+                case UnaryOp::Round: res = keel::round(v); break;
+                case UnaryOp::Fix: res = keel::trunc(v); break;
+                case UnaryOp::Sqrt: res = keel::sqrt(v); break;
+                }
+            }
+            if (!is_zero_val(res)) {
+                out.row_idx.push_back(A.row_idx[p]);
+                out.values.push_back(res);
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+SparseMatrix<c64> unary_sqrt_as_complex(const SparseMatrix<f64>& A, Allocator* alloc) {
+    SparseMatrix<c64> out(A.rows, A.cols, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < A.cols; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const c64 z = keel::sqrt(c64(A.values[p], 0.0));
+            if (!is_zero_val(z)) {
+                out.row_idx.push_back(A.row_idx[p]);
+                out.values.push_back(z);
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> pow_scalar(const SparseMatrix<T>& A, f64 p, Allocator* alloc) {
+    if (!keel::is_finite(p) || p <= 0.0) {
+        return SparseMatrix<T>(A.rows, A.cols, alloc);
+    }
+    SparseMatrix<T> out(A.rows, A.cols, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+
+    for (usize j = 0; j < A.cols; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize idx = sa; idx < ea; ++idx) {
+            const T res = keel::pow(A.values[idx], p);
+            if (!is_zero_val(res)) {
+                out.row_idx.push_back(A.row_idx[idx]);
+                out.values.push_back(res);
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+SparseMatrix<u8> ewise_cmp_sparse(
+    const SparseMatrix<f64>& A, const SparseMatrix<f64>& B, CmpOp op, Allocator* alloc) {
+    if (A.rows != B.rows || A.cols != B.cols) {
+        return SparseMatrix<u8>(A.rows, A.cols, alloc);
+    }
+    const usize m = A.rows;
+    const usize n = A.cols;
+    SparseMatrix<u8> out(m, n, alloc);
+    if (m == 0 || n == 0) return out;
+
+    const bool dense_when_zero = (op == CmpOp::Eq || op == CmpOp::Le || op == CmpOp::Ge);
+    out.col_ptr[0] = i64(0);
+
+    if (!dense_when_zero) {
+        out.row_idx.reserve(A.values.size() + B.values.size());
+        out.values.reserve(A.values.size() + B.values.size());
+        const i64 mi = as<i64>(m);
+        for (usize j = 0; j < n; ++j) {
+            usize pa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            usize pb = as<usize>(B.col_ptr[j]);
+            const usize eb = as<usize>(B.col_ptr[j + 1]);
+            while (pa < ea || pb < eb) {
+                const i64 ra = (pa < ea) ? A.row_idx[pa] : mi;
+                const i64 rb = (pb < eb) ? B.row_idx[pb] : mi;
+                const i64 r = (ra <= rb) ? ra : rb;
+                const f64 xv = (ra <= rb) ? A.values[pa++] : 0.0;
+                const f64 yv = (rb <= ra) ? B.values[pb++] : 0.0;
+                if (eval_cmp_op(xv, yv, op)) {
+                    out.row_idx.push_back(r);
+                    out.values.push_back(u8(1));
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+    } else {
+        for (usize j = 0; j < n; ++j) {
+            usize pa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            usize pb = as<usize>(B.col_ptr[j]);
+            const usize eb = as<usize>(B.col_ptr[j + 1]);
+            for (usize i = 0; i < m; ++i) {
+                const i64 ri = as<i64>(i);
+                const f64 xv = (pa < ea && A.row_idx[pa] == ri) ? A.values[pa++] : 0.0;
+                const f64 yv = (pb < eb && B.row_idx[pb] == ri) ? B.values[pb++] : 0.0;
+                if (eval_cmp_op(xv, yv, op)) {
+                    out.row_idx.push_back(ri);
+                    out.values.push_back(u8(1));
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> reduce_sum(const SparseMatrix<T>& A, i32 dim, Allocator* alloc) {
+    const usize m = A.rows;
+    const usize n = A.cols;
+    if (dim == 0) dim = (m == 1 && n > 1) ? 2 : 1;
+
+    if (dim == -1) {
+        SparseMatrix<T> out(1, 1, alloc);
+        T acc = T(0);
+        for (usize p = 0; p < A.values.size(); ++p) {
+            acc += A.values[p];
+        }
+        if (!is_zero_val(acc)) {
+            out.row_idx.push_back(i64(0));
+            out.values.push_back(acc);
+            out.col_ptr[1] = i64(1);
+        }
+        return out;
+    }
+
+    if (dim == 1) {
+        SparseMatrix<T> out(1, n, alloc);
+        out.row_idx.reserve(n);
+        out.values.reserve(n);
+        out.col_ptr[0] = i64(0);
+        for (usize j = 0; j < n; ++j) {
+            T acc = T(0);
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = sa; p < ea; ++p) acc += A.values[p];
+            if (!is_zero_val(acc)) {
+                out.row_idx.push_back(i64(0));
+                out.values.push_back(acc);
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+        return out;
+    }
+
+    if (dim == 2) {
+        SparseMatrix<T> out(m, 1, alloc);
+        if (m == 0 || A.values.empty()) return out;
+        ArenaTemp scratch = get_scratch(alloc);
+        Array<T> row_acc(m, T(0), scratch.allocator());
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                row_acc[as<usize>(A.row_idx[p])] += A.values[p];
+            }
+        }
+        out.row_idx.reserve(m);
+        out.values.reserve(m);
+        for (usize i = 0; i < m; ++i) {
+            if (!is_zero_val(row_acc[i])) {
+                out.row_idx.push_back(as<i64>(i));
+                out.values.push_back(row_acc[i]);
+            }
+        }
+        out.col_ptr[1] = as<i64>(out.values.size());
+        return out;
+    }
+
+    return clone_sparse_with_alloc(A, alloc);
+}
+
+template <typename T>
+SparseMatrix<T> reduce_prod(const SparseMatrix<T>& A, i32 dim, Allocator* alloc) {
+    const usize m = A.rows;
+    const usize n = A.cols;
+    if (dim == 0) dim = (m == 1 && n > 1) ? 2 : 1;
+
+    if (dim == -1) {
+        SparseMatrix<T> out(1, 1, alloc);
+        if (m == 0 || n == 0) {
+            out.row_idx.push_back(i64(0));
+            out.values.push_back(T(1));
+            out.col_ptr[1] = i64(1);
+            return out;
+        }
+        bool has_implicit_zero = false;
+        for (usize j = 0; j < n; ++j) {
+            if (as<usize>(A.col_ptr[j + 1] - A.col_ptr[j]) < m) {
+                has_implicit_zero = true;
+                break;
+            }
+        }
+        if (has_implicit_zero) {
+            for (usize p = 0; p < A.values.size(); ++p) {
+                if (!val_is_finite(A.values[p])) {
+                    out.row_idx.push_back(i64(0));
+                    out.values.push_back(T(0) * A.values[p]);
+                    out.col_ptr[1] = i64(1);
+                    return out;
+                }
+            }
+            return out;
+        }
+        T acc = T(1);
+        for (usize p = 0; p < A.values.size(); ++p) {
+            acc *= A.values[p];
+        }
+        if (!is_zero_val(acc)) {
+            out.row_idx.push_back(i64(0));
+            out.values.push_back(acc);
+            out.col_ptr[1] = i64(1);
+        }
+        return out;
+    }
+
+    if (dim == 1) {
+        SparseMatrix<T> out(1, n, alloc);
+        out.row_idx.reserve(n);
+        out.values.reserve(n);
+        out.col_ptr[0] = i64(0);
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            if (ea - sa == m) {
+                T acc = T(1);
+                for (usize p = sa; p < ea; ++p) acc *= A.values[p];
+                if (!is_zero_val(acc)) {
+                    out.row_idx.push_back(i64(0));
+                    out.values.push_back(acc);
+                }
+            } else {
+                for (usize p = sa; p < ea; ++p) {
+                    if (!val_is_finite(A.values[p])) {
+                        out.row_idx.push_back(i64(0));
+                        out.values.push_back(T(0) * A.values[p]);
+                        break;
+                    }
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+        return out;
+    }
+
+    if (dim == 2) {
+        SparseMatrix<T> out(m, 1, alloc);
+        if (m == 0) return out;
+        ArenaTemp scratch = get_scratch(alloc);
+        Allocator* salloc = scratch.allocator();
+        Array<T> row_prod(m, T(1), salloc);
+        Array<usize> row_cnt(m, usize(0), salloc);
+        Array<u8> row_nf(m, u8(0), salloc);
+        Array<T> row_nf_val(m, T(0), salloc);
+
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                const usize r = as<usize>(A.row_idx[p]);
+                const T v = A.values[p];
+                if (!is_zero_val(v)) {
+                    row_prod[r] *= v;
+                    ++row_cnt[r];
+                    if (!val_is_finite(v) && row_nf[r] == u8(0)) {
+                        row_nf[r] = u8(1);
+                        row_nf_val[r] = v;
+                    }
+                }
+            }
+        }
+        out.row_idx.reserve(m);
+        out.values.reserve(m);
+        for (usize i = 0; i < m; ++i) {
+            if (row_cnt[i] == n) {
+                if (!is_zero_val(row_prod[i])) {
+                    out.row_idx.push_back(as<i64>(i));
+                    out.values.push_back(row_prod[i]);
+                }
+            } else if (row_nf[i] != u8(0)) {
+                out.row_idx.push_back(as<i64>(i));
+                out.values.push_back(T(0) * row_nf_val[i]);
+            }
+        }
+        out.col_ptr[1] = as<i64>(out.values.size());
+        return out;
+    }
+
+    return clone_sparse_with_alloc(A, alloc);
+}
+
 #define KEEL_SPARSE_INST_OPS(T) \
     template SparseMatrix<T> transpose<T>(const SparseMatrix<T>&, bool, Allocator*); \
     template SparseMatrix<T> scale<T>(const SparseMatrix<T>&, T, Allocator*); \
     template Result<SparseMatrix<T>> add<T>(const SparseMatrix<T>&, T, const SparseMatrix<T>&, T, Allocator*); \
     template Result<SparseMatrix<T>> ewise_mul<T>(const SparseMatrix<T>&, const SparseMatrix<T>&, Allocator*); \
     template Result<SparseMatrix<T>> ewise_mul_dense<T>(const SparseMatrix<T>&, const T*, usize, usize, usize, Allocator*); \
+    template Result<SparseMatrix<T>> ewise_mul_dense_broadcast<T>(const SparseMatrix<T>&, const T*, usize, usize, usize, Allocator*); \
     template SparseMatrix<T> kron<T>(const SparseMatrix<T>&, const SparseMatrix<T>&, Allocator*); \
     template SparseMatrix<T> tril<T>(const SparseMatrix<T>&, i64, Allocator*); \
     template SparseMatrix<T> triu<T>(const SparseMatrix<T>&, i64, Allocator*); \
     template void spmv<T>(const SparseMatrix<T>&, const T*, T*) noexcept; \
     template void spmm_dense<T>(const SparseMatrix<T>&, const T*, usize, usize, T*, usize) noexcept; \
-    template Result<SparseMatrix<T>> spgemm<T>(const SparseMatrix<T>&, const SparseMatrix<T>&, Allocator*)
+    template Result<SparseMatrix<T>> spgemm<T>(const SparseMatrix<T>&, const SparseMatrix<T>&, Allocator*); \
+    template SparseMatrix<T> flip<T>(const SparseMatrix<T>&, i32, Allocator*); \
+    template SparseMatrix<T> rot90<T>(const SparseMatrix<T>&, i32, Allocator*); \
+    template SparseMatrix<T> repmat<T>(const SparseMatrix<T>&, usize, usize, Allocator*); \
+    template SparseMatrix<T> circshift<T>(const SparseMatrix<T>&, i64, i64, Allocator*); \
+    template SparseMatrix<T> repelem<T>(const SparseMatrix<T>&, ArrayRef<usize>, ArrayRef<usize>, Allocator*); \
+    template SparseMatrix<f64> unary_map_real<T>(const SparseMatrix<T>&, UnaryOp, Allocator*)
 
 KEEL_SPARSE_INST_OPS(f64);
 KEEL_SPARSE_INST_OPS(c64);
 KEEL_SPARSE_INST_OPS(u8);
 #undef KEEL_SPARSE_INST_OPS
+
+template SparseMatrix<f64> unary_map<f64>(const SparseMatrix<f64>&, UnaryOp, Allocator*);
+template SparseMatrix<c64> unary_map<c64>(const SparseMatrix<c64>&, UnaryOp, Allocator*);
+template SparseMatrix<f64> pow_scalar<f64>(const SparseMatrix<f64>&, f64, Allocator*);
+template SparseMatrix<c64> pow_scalar<c64>(const SparseMatrix<c64>&, f64, Allocator*);
+template SparseMatrix<f64> reduce_sum<f64>(const SparseMatrix<f64>&, i32, Allocator*);
+template SparseMatrix<c64> reduce_sum<c64>(const SparseMatrix<c64>&, i32, Allocator*);
+template SparseMatrix<f64> reduce_prod<f64>(const SparseMatrix<f64>&, i32, Allocator*);
+template SparseMatrix<c64> reduce_prod<c64>(const SparseMatrix<c64>&, i32, Allocator*);
 
 } // namespace keel::sparse

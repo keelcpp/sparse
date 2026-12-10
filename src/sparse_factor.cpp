@@ -76,30 +76,12 @@ void sort_col_pair(i64* rows, T* vals, usize len) noexcept {
 }
 
 template <typename T>
-SparseMatrix<T> permute_sym(
-    const SparseMatrix<T>& A, ArrayRef<i64> inv_perm, Allocator* alloc) {
-    const usize n = A.rows;
-    Array<i64> rows(alloc);
-    Array<i64> cols(alloc);
-    Array<T> vals(alloc);
-    rows.reserve(A.values.size());
-    cols.reserve(A.values.size());
-    vals.reserve(A.values.size());
-    for (usize j = 0; j < n; ++j) {
-        const i64 pj = inv_perm[j];
-        const usize sa = as<usize>(A.col_ptr[j]);
-        const usize ea = as<usize>(A.col_ptr[j + 1]);
-        for (usize p = sa; p < ea; ++p) {
-            rows.push_back(inv_perm[as<usize>(A.row_idx[p])]);
-            cols.push_back(pj);
-            vals.push_back(A.values[p]);
-        }
+[[nodiscard]] f64 elem_abs_t(const T& v) noexcept {
+    if constexpr (IsSame<T, u8>) {
+        return (v != u8(0)) ? 1.0 : 0.0;
+    } else {
+        return keel::abs(v);
     }
-    auto res = from_triplets<T>(
-        n, n, ArrayRef<i64>(rows.data(), rows.size()),
-        ArrayRef<i64>(cols.data(), cols.size()),
-        ArrayRef<T>(vals.data(), vals.size()), true, alloc);
-    return res.is_ok() ? keel::move(*res) : SparseMatrix<T>(n, n, alloc);
 }
 
 enum class TriKind : u8 { None = 0, Diag, Upper, Lower };
@@ -184,6 +166,286 @@ bool is_hermitian_or_symmetric(const SparseMatrix<T>& A, bool hermitian) noexcep
         if (!(A.values[p] == AT.values[p])) return false;
     }
     return true;
+}
+
+template <typename T>
+bool is_skew_hermitian_or_symmetric(const SparseMatrix<T>& A, bool hermitian) noexcept {
+    if (A.rows != A.cols) return false;
+    if constexpr (IsSame<T, u8>) {
+        (void)hermitian;
+        for (usize p = 0; p < A.values.size(); ++p) {
+            if (A.values[p] != u8(0)) return false;
+        }
+        return true;
+    } else {
+        ArenaTemp scratch = get_scratch(A.allocator());
+        SparseMatrix<T> AT = transpose(A, hermitian, scratch.allocator());
+        if (A.values.size() != AT.values.size()) return false;
+        for (usize j = 0; j <= A.cols; ++j) {
+            if (A.col_ptr[j] != AT.col_ptr[j]) return false;
+        }
+        for (usize p = 0; p < A.values.size(); ++p) {
+            if (A.row_idx[p] != AT.row_idx[p]) return false;
+            if (!(A.values[p] == -AT.values[p])) return false;
+        }
+        return true;
+    }
+}
+
+template <typename T>
+bool is_tril(const SparseMatrix<T>& A) noexcept {
+    for (usize j = 0; j < A.cols; ++j) {
+        const i64 jc = as<i64>(j);
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            if (A.row_idx[p] < jc && !is_zero_f(A.values[p])) return false;
+        }
+    }
+    return true;
+}
+
+template <typename T>
+bool is_triu(const SparseMatrix<T>& A) noexcept {
+    for (usize j = 0; j < A.cols; ++j) {
+        const i64 jc = as<i64>(j);
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            if (A.row_idx[p] > jc && !is_zero_f(A.values[p])) return false;
+        }
+    }
+    return true;
+}
+
+template <typename T>
+f64 norm(const SparseMatrix<T>& A, NormKind kind, f64 p, Allocator* alloc) {
+    if (A.rows == 0 || A.cols == 0) return 0.0;
+
+    if (kind == NormKind::Frobenius) {
+        f64 ss = 0.0;
+        for (usize idx = 0; idx < A.values.size(); ++idx) {
+            const f64 av = elem_abs_t(A.values[idx]);
+            ss += av * av;
+        }
+        return keel::sqrt(ss);
+    }
+
+    const bool is_vec = (A.rows == 1 || A.cols == 1);
+    const bool is_pos_inf = (kind == NormKind::Inf) ||
+                            (kind == NormKind::VectorP && keel::is_inf(p) && p > 0.0);
+    const bool is_one = (kind == NormKind::One) || (kind == NormKind::VectorP && p == 1.0);
+
+    if (is_vec) {
+        if (is_pos_inf) {
+            f64 acc = 0.0;
+            for (usize idx = 0; idx < A.values.size(); ++idx) {
+                const f64 av = elem_abs_t(A.values[idx]);
+                if (av > acc || keel::is_nan(av)) acc = av;
+            }
+            return acc;
+        }
+        if (is_one) {
+            f64 acc = 0.0;
+            for (usize idx = 0; idx < A.values.size(); ++idx) {
+                acc += elem_abs_t(A.values[idx]);
+            }
+            return acc;
+        }
+        if (kind == NormKind::VectorP && p == 2.0) {
+            return norm(A, NormKind::Frobenius, 2.0, alloc);
+        }
+        f64 acc = 0.0;
+        for (usize idx = 0; idx < A.values.size(); ++idx) {
+            acc += keel::pow(elem_abs_t(A.values[idx]), p);
+        }
+        return keel::pow(acc, 1.0 / p);
+    }
+
+    if (is_one) {
+        f64 mx = 0.0;
+        for (usize j = 0; j < A.cols; ++j) {
+            f64 col_sum = 0.0;
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize idx = sa; idx < ea; ++idx) {
+                col_sum += elem_abs_t(A.values[idx]);
+            }
+            if (col_sum > mx || keel::is_nan(col_sum)) mx = col_sum;
+        }
+        return mx;
+    }
+
+    if (is_pos_inf) {
+        ArenaTemp scratch = get_scratch(alloc);
+        Array<f64> row_sum(A.rows, 0.0, scratch.allocator());
+        for (usize j = 0; j < A.cols; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize idx = sa; idx < ea; ++idx) {
+                row_sum[as<usize>(A.row_idx[idx])] += elem_abs_t(A.values[idx]);
+            }
+        }
+        f64 mx = 0.0;
+        for (usize i = 0; i < A.rows; ++i) {
+            if (row_sum[i] > mx || keel::is_nan(row_sum[i])) mx = row_sum[i];
+        }
+        return mx;
+    }
+
+    return kNaN;
+}
+
+template <typename T>
+SparseMatrix<T> permute_sym(
+    const SparseMatrix<T>& A, ArrayRef<i64> perm, Allocator* alloc) {
+    const usize n = A.rows;
+    if (A.rows != A.cols || perm.size() != n) {
+        return SparseMatrix<T>(A.rows, A.cols, alloc);
+    }
+    if (n == 0) return SparseMatrix<T>(0, 0, alloc);
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<i64> inv_perm(n, i64(-1), salloc);
+    for (usize i = 0; i < n; ++i) {
+        if (perm[i] >= i64(0) && as<usize>(perm[i]) < n) {
+            inv_perm[as<usize>(perm[i])] = as<i64>(i);
+        }
+    }
+
+    Array<i64> rows(salloc);
+    Array<i64> cols(salloc);
+    Array<T> vals(salloc);
+    rows.reserve(A.values.size());
+    cols.reserve(A.values.size());
+    vals.reserve(A.values.size());
+    for (usize j = 0; j < n; ++j) {
+        const i64 pj = inv_perm[j];
+        if (pj < i64(0)) continue;
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const i64 pr = inv_perm[as<usize>(A.row_idx[p])];
+            if (pr < i64(0)) continue;
+            rows.push_back(pr);
+            cols.push_back(pj);
+            vals.push_back(A.values[p]);
+        }
+    }
+    auto res = from_triplets<T>(
+        n, n, ArrayRef<i64>(rows.data(), rows.size()),
+        ArrayRef<i64>(cols.data(), cols.size()),
+        ArrayRef<T>(vals.data(), vals.size()), true, alloc);
+    return res.is_ok() ? keel::move(*res) : SparseMatrix<T>(n, n, alloc);
+}
+
+template <typename T>
+SparseMatrix<T> row_equilibrate(
+    const SparseMatrix<T>& A, SparseMatrix<f64>& D_out, Allocator* alloc) {
+    const usize m = A.rows;
+    const usize n = A.cols;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> row_scale(m, 0.0, scratch.allocator());
+    for (usize j = 0; j < n; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const usize r = as<usize>(A.row_idx[p]);
+            const f64 av = keel::abs(A.values[p]);
+            if (av > row_scale[r] || keel::is_nan(av)) {
+                row_scale[r] = av;
+            }
+        }
+    }
+    for (usize i = 0; i < m; ++i) {
+        if (row_scale[i] == 0.0) row_scale[i] = 1.0;
+    }
+
+    D_out = SparseMatrix<f64>(m, m, alloc);
+    D_out.row_idx.resize(m);
+    D_out.values.resize(m);
+    for (usize i = 0; i < m; ++i) {
+        D_out.col_ptr[i] = as<i64>(i);
+        D_out.row_idx[i] = as<i64>(i);
+        D_out.values[i] = row_scale[i];
+    }
+    D_out.col_ptr[m] = as<i64>(m);
+
+    SparseMatrix<T> out(m, n, alloc);
+    out.row_idx.reserve(A.values.size());
+    out.values.reserve(A.values.size());
+    out.col_ptr[0] = i64(0);
+    for (usize j = 0; j < n; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const i64 r = A.row_idx[p];
+            const T scaled = A.values[p] / row_scale[as<usize>(r)];
+            if (!is_zero_f(scaled)) {
+                out.row_idx.push_back(r);
+                out.values.push_back(scaled);
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> slice_leading(
+    const SparseMatrix<T>& A, usize max_rows, usize max_cols, Allocator* alloc) {
+    const usize nr = keel::min(A.rows, max_rows);
+    const usize nc = keel::min(A.cols, max_cols);
+    SparseMatrix<T> out(nr, nc, alloc);
+    out.col_ptr[0] = i64(0);
+    for (usize j = 0; j < nc; ++j) {
+        const usize sa = as<usize>(A.col_ptr[j]);
+        const usize ea = as<usize>(A.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const i64 r = A.row_idx[p];
+            if (as<usize>(r) < nr && !is_zero_f(A.values[p])) {
+                out.row_idx.push_back(r);
+                out.values.push_back(A.values[p]);
+            }
+        }
+        out.col_ptr[j + 1] = as<i64>(out.values.size());
+    }
+    return out;
+}
+
+template <typename T>
+SparseMatrix<T> perm_matrix(
+    usize n, ArrayRef<i64> perm, bool rows_are_perm, Allocator* alloc) {
+    if (n == 0 || perm.size() != n) {
+        return SparseMatrix<T>(n, n, alloc);
+    }
+    for (usize k = 0; k < n; ++k) {
+        if (perm[k] < i64(0) || as<usize>(perm[k]) >= n) {
+            return SparseMatrix<T>(n, n, alloc);
+        }
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    Array<i64> r(n, i64(0), salloc);
+    Array<i64> c(n, i64(0), salloc);
+    Array<T> v(n, T(1), salloc);
+    for (usize k = 0; k < n; ++k) {
+        if (rows_are_perm) {
+            r[k] = as<i64>(k);
+            c[k] = perm[k];
+        } else {
+            r[k] = perm[k];
+            c[k] = as<i64>(k);
+        }
+    }
+    auto res = from_triplets<T>(
+        n, n, ArrayRef<i64>(r.data(), n), ArrayRef<i64>(c.data(), n),
+        ArrayRef<T>(v.data(), n), true, alloc);
+    return res.is_ok() ? keel::move(*res) : SparseMatrix<T>(n, n, alloc);
 }
 
 template <typename T>
@@ -981,10 +1243,8 @@ Result<void> solve(
         if (has_positive_real_diag(A) && is_hermitian_or_symmetric(A, true)) {
             Array<i64> perm(n, i64(0), salloc);
             sym_min_degree_order(A, perm, salloc);
-            Array<i64> inv_perm(n, i64(0), salloc);
-            for (usize i = 0; i < n; ++i) inv_perm[as<usize>(perm[i])] = as<i64>(i);
 
-            SparseMatrix<T> Ap = permute_sym(A, ArrayRef<i64>(inv_perm.data(), n), salloc);
+            SparseMatrix<T> Ap = permute_sym(A, ArrayRef<i64>(perm.data(), n), salloc);
             auto ch_res = chol<T>(Ap, true, salloc);
             if (ch_res.is_ok() && ch_res->fail_pos == 0) {
                 Array<T> xp(n * rhs_cols, T(0), salloc);
@@ -1063,19 +1323,177 @@ Result<void> solve(
     return Error::ok();
 }
 
+template <typename T>
+Result<SparseMatrix<T>> ichol(
+    const SparseMatrix<T>& A, const IcholOptions& opts, Allocator* alloc) {
+    if (A.rows != A.cols) return ErrorCode::InvalidArgument;
+    if (opts.droptol < 0.0 || keel::is_nan(opts.droptol) || keel::is_nan(opts.diagcomp)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = A.rows;
+    if (n == 0) return SparseMatrix<T>(0, 0, alloc);
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    SparseMatrix<T> trA = tril(A, i64(0), salloc);
+    const bool ict = (opts.type == IcholType::Ict);
+
+    Array<T> w(n, T(0), salloc);
+    Array<T> comp_diag(n, T(0), salloc);
+    Array<u8> in_w(n, u8(0), salloc);
+    Array<u8> in_orig(n, u8(0), salloc);
+    Array<usize> active(salloc);
+    active.reserve(n);
+
+    Array<Array<i64>> l_rows(salloc);
+    Array<Array<T>> l_vals(salloc);
+    l_rows.reserve(n);
+    l_vals.reserve(n);
+
+    Array<Array<usize>> row_cols(salloc);
+    row_cols.reserve(n);
+    for (usize i = 0; i < n; ++i) row_cols.push_back(Array<usize>(salloc));
+    Array<usize> next_pos(n, usize(0), salloc);
+
+    Array<i64> r_tri(salloc);
+    Array<i64> c_tri(salloc);
+    Array<T> v_tri(salloc);
+    r_tri.reserve(trA.values.size() * 2 + n);
+    c_tri.reserve(trA.values.size() * 2 + n);
+    v_tri.reserve(trA.values.size() * 2 + n);
+
+    for (usize j = 0; j < n; ++j) {
+        active.resize(0);
+        f64 col_norm = 0.0;
+        const usize sa = as<usize>(trA.col_ptr[j]);
+        const usize ea = as<usize>(trA.col_ptr[j + 1]);
+        for (usize p = sa; p < ea; ++p) {
+            const usize r = as<usize>(trA.row_idx[p]);
+            w[r] = trA.values[p];
+            in_w[r] = u8(1);
+            in_orig[r] = u8(1);
+            active.push_back(r);
+            col_norm += keel::abs(trA.values[p]);
+        }
+        if (in_w[j] == u8(0)) {
+            w[j] = T(0);
+            in_w[j] = u8(1);
+            active.push_back(j);
+        }
+        w[j] += T(opts.diagcomp);
+        w[j] += comp_diag[j];
+
+        const Array<usize>& rlist = row_cols[j];
+        for (usize rk = 0; rk < rlist.size(); ++rk) {
+            const usize k = rlist[rk];
+            const usize lkp = next_pos[k];
+            const T ljk_conj = conj_t(l_vals[k][lkp]);
+            const Array<i64>& ck_rows = l_rows[k];
+            const Array<T>& ck_vals = l_vals[k];
+            for (usize p = lkp; p < ck_rows.size(); ++p) {
+                const usize i = as<usize>(ck_rows[p]);
+                if (in_w[i] == u8(0)) {
+                    w[i] = T(0);
+                    in_w[i] = u8(1);
+                    active.push_back(i);
+                }
+                w[i] -= ck_vals[p] * ljk_conj;
+            }
+            next_pos[k] = lkp + 1;
+        }
+
+        const f64 drop_bound = opts.droptol * col_norm;
+        for (usize idx = 0; idx < active.size(); ++idx) {
+            const usize i = active[idx];
+            if (i <= j) continue;
+            const bool keep = ict ? (keel::abs(w[i]) >= drop_bound) : (in_orig[i] != u8(0));
+            if (!keep) {
+                if (opts.michol) {
+                    w[j] += w[i];
+                    comp_diag[i] += conj_t(w[i]);
+                }
+                in_w[i] = u8(0);
+            }
+        }
+
+        const f64 diag_re = real_part_t(w[j]);
+        if (!(diag_re > 0.0)) {
+            return ErrorCode::InvalidData;
+        }
+        const f64 diag_sqrt = keel::sqrt(diag_re);
+
+        // Collect kept indices in ascending order so next_pos advances linearly.
+        Array<i64> col_rows(salloc);
+        Array<T> col_vals(salloc);
+        for (usize idx = 0; idx < active.size(); ++idx) {
+            const usize i = active[idx];
+            if (in_w[i] == u8(0)) continue;
+            if (i == j) {
+                col_rows.push_back(as<i64>(j));
+                col_vals.push_back(T(diag_sqrt));
+            } else if (i > j) {
+                col_rows.push_back(as<i64>(i));
+                col_vals.push_back(w[i] / diag_sqrt);
+            }
+        }
+        sort_col_pair(col_rows.data(), col_vals.data(), col_rows.size());
+
+        for (usize p = 0; p < col_rows.size(); ++p) {
+            const usize r = as<usize>(col_rows[p]);
+            r_tri.push_back(col_rows[p]);
+            c_tri.push_back(as<i64>(j));
+            v_tri.push_back(col_vals[p]);
+            if (r > j) row_cols[r].push_back(j);
+        }
+        next_pos[j] = (col_rows.size() > 1) ? usize(1) : col_rows.size();
+        l_rows.push_back(keel::move(col_rows));
+        l_vals.push_back(keel::move(col_vals));
+
+        for (usize idx = 0; idx < active.size(); ++idx) {
+            in_w[active[idx]] = u8(0);
+            in_orig[active[idx]] = u8(0);
+        }
+    }
+
+    auto L_res = from_triplets<T>(
+        n, n, ArrayRef<i64>(r_tri.data(), r_tri.size()),
+        ArrayRef<i64>(c_tri.data(), c_tri.size()),
+        ArrayRef<T>(v_tri.data(), v_tri.size()), true, opts.upper ? salloc : alloc);
+    if (!L_res.is_ok()) return L_res.error();
+    if (opts.upper) return transpose(*L_res, true, alloc);
+    return keel::move(*L_res);
+}
+
 #define KEEL_SPARSE_INST_FAC(T) \
     template bool is_hermitian_or_symmetric<T>(const SparseMatrix<T>&, bool) noexcept; \
+    template bool is_skew_hermitian_or_symmetric<T>(const SparseMatrix<T>&, bool) noexcept; \
+    template bool is_tril<T>(const SparseMatrix<T>&) noexcept; \
+    template bool is_triu<T>(const SparseMatrix<T>&) noexcept; \
+    template f64 norm<T>(const SparseMatrix<T>&, NormKind, f64, Allocator*); \
+    template SparseMatrix<T> permute_sym<T>(const SparseMatrix<T>&, ArrayRef<i64>, Allocator*); \
+    template SparseMatrix<T> row_equilibrate<T>(const SparseMatrix<T>&, SparseMatrix<f64>&, Allocator*); \
+    template SparseMatrix<T> slice_leading<T>(const SparseMatrix<T>&, usize, usize, Allocator*); \
+    template SparseMatrix<T> perm_matrix<T>(usize, ArrayRef<i64>, bool, Allocator*); \
     template void sym_min_degree_order<T>(const SparseMatrix<T>&, Array<i64>&, Allocator*); \
     template Result<void> solve_lower<T>(const SparseMatrix<T>&, const T*, usize, usize, T*, usize, bool, bool, bool); \
     template Result<void> solve_upper<T>(const SparseMatrix<T>&, const T*, usize, usize, T*, usize, bool, bool); \
     template Result<CholResult<T>> chol<T>(const SparseMatrix<T>&, bool, Allocator*); \
     template Result<LuResult<T>> lu<T>(const SparseMatrix<T>&, bool, Allocator*); \
     template Result<QrResult<T>> qr<T>(const SparseMatrix<T>&, bool, Allocator*); \
-    template Result<void> solve<T>(const SparseMatrix<T>&, const T*, usize, usize, T*, usize, Allocator*)
+    template Result<void> solve<T>(const SparseMatrix<T>&, const T*, usize, usize, T*, usize, Allocator*); \
+    template Result<SparseMatrix<T>> ichol<T>(const SparseMatrix<T>&, const IcholOptions&, Allocator*)
 
 KEEL_SPARSE_INST_FAC(f64);
 KEEL_SPARSE_INST_FAC(c64);
 template void sym_min_degree_order<u8>(const SparseMatrix<u8>&, Array<i64>&, Allocator*);
+template bool is_skew_hermitian_or_symmetric<u8>(const SparseMatrix<u8>&, bool) noexcept;
+template bool is_tril<u8>(const SparseMatrix<u8>&) noexcept;
+template bool is_triu<u8>(const SparseMatrix<u8>&) noexcept;
+template f64 norm<u8>(const SparseMatrix<u8>&, NormKind, f64, Allocator*);
+template SparseMatrix<u8> permute_sym<u8>(const SparseMatrix<u8>&, ArrayRef<i64>, Allocator*);
+template SparseMatrix<u8> slice_leading<u8>(const SparseMatrix<u8>&, usize, usize, Allocator*);
+template SparseMatrix<u8> perm_matrix<u8>(usize, ArrayRef<i64>, bool, Allocator*);
 #undef KEEL_SPARSE_INST_FAC
 
 } // namespace keel::sparse

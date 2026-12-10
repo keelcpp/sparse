@@ -102,6 +102,53 @@ struct IluResult {
     Array<i64> p;
 };
 
+enum class IcholType : u8 {
+    NoFill = 0,
+    Ict = 1,
+};
+
+struct IcholOptions {
+    IcholType type = IcholType::NoFill;
+    f64 droptol = 0.0;
+    bool michol = false;
+    bool upper = false;
+    f64 diagcomp = 0.0;
+};
+
+enum class NormKind : u8 {
+    One = 0,
+    Inf = 1,
+    Frobenius = 2,
+    VectorP = 3,
+};
+
+enum class UnaryOp : u8 {
+    Abs = 0,
+    Real,
+    Imag,
+    Conj,
+    Sin,
+    Tan,
+    Sign,
+    Floor,
+    Ceil,
+    Round,
+    Fix,
+    Sqrt,
+};
+
+enum class CmpOp : u8 {
+    Eq = 0,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Xor,
+};
+
 // ── Construction & Conversion ────────────────────────────────────────────────
 
 template <typename T>
@@ -137,6 +184,37 @@ void find_triplets(const SparseMatrix<T>& A, Array<i64>& rows_out, Array<i64>& c
 template <typename Dst, typename Src>
 [[nodiscard]] SparseMatrix<Dst> cast(const SparseMatrix<Src>& A, Allocator* alloc = nullptr);
 
+template <typename T>
+[[nodiscard]] Array<i64> nonzero_diags(const SparseMatrix<T>& A, Allocator* alloc = nullptr);
+
+template <typename T>
+void extract_diags(
+    const SparseMatrix<T>& A, ArrayRef<i64> diags, T* B_col_major, usize b_rows, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] Result<SparseMatrix<T>> replace_diags(
+    const SparseMatrix<T>& A, const T* B_col_major, usize bm, usize bn, ArrayRef<i64> diags,
+    Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> diag_from_vec(
+    usize vec_len, const T* vals, i64 k, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> diag_from_sparse_vec(
+    const SparseMatrix<T>& A, i64 k, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> diag_extract(
+    const SparseMatrix<T>& A, i64 k, Allocator* alloc = nullptr);
+
+template <typename Dst, typename Src>
+[[nodiscard]] Result<SparseMatrix<Dst>> replace_nz_values(
+    const SparseMatrix<Src>& pattern, ArrayRef<Dst> nz_vals, Allocator* alloc = nullptr);
+
+[[nodiscard]] SparseMatrix<f64> accum_div_counts(
+    const SparseMatrix<f64>& sum_mat, const SparseMatrix<f64>& count_mat, Allocator* alloc = nullptr);
+
 // ── Structural & Arithmetic Operations ───────────────────────────────────────
 
 template <typename T>
@@ -156,6 +234,54 @@ template <typename T>
 template <typename T>
 [[nodiscard]] Result<SparseMatrix<T>> ewise_mul_dense(
     const SparseMatrix<T>& A, const T* B, usize bm, usize bn, usize ld, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] Result<SparseMatrix<T>> ewise_mul_dense_broadcast(
+    const SparseMatrix<T>& A, const T* B, usize bm, usize bn, usize ld, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> flip(const SparseMatrix<T>& A, i32 axis, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> rot90(const SparseMatrix<T>& A, i32 k_mod, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> repmat(
+    const SparseMatrix<T>& A, usize tm, usize tn, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> circshift(
+    const SparseMatrix<T>& A, i64 k_row, i64 k_col, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> repelem(
+    const SparseMatrix<T>& A, ArrayRef<usize> row_map, ArrayRef<usize> col_map, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<f64> unary_map_real(
+    const SparseMatrix<T>& A, UnaryOp op, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> unary_map(
+    const SparseMatrix<T>& A, UnaryOp op, Allocator* alloc = nullptr);
+
+[[nodiscard]] SparseMatrix<c64> unary_sqrt_as_complex(
+    const SparseMatrix<f64>& A, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> pow_scalar(
+    const SparseMatrix<T>& A, f64 p, Allocator* alloc = nullptr);
+
+[[nodiscard]] SparseMatrix<u8> ewise_cmp_sparse(
+    const SparseMatrix<f64>& A, const SparseMatrix<f64>& B, CmpOp op, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> reduce_sum(
+    const SparseMatrix<T>& A, i32 dim, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> reduce_prod(
+    const SparseMatrix<T>& A, i32 dim, Allocator* alloc = nullptr);
 
 template <typename T>
 [[nodiscard]] SparseMatrix<T> kron(
@@ -182,6 +308,35 @@ template <typename T>
 
 template <typename T>
 [[nodiscard]] bool is_hermitian_or_symmetric(const SparseMatrix<T>& A, bool hermitian = true) noexcept;
+
+template <typename T>
+[[nodiscard]] bool is_skew_hermitian_or_symmetric(const SparseMatrix<T>& A, bool hermitian = true) noexcept;
+
+template <typename T>
+[[nodiscard]] bool is_tril(const SparseMatrix<T>& A) noexcept;
+
+template <typename T>
+[[nodiscard]] bool is_triu(const SparseMatrix<T>& A) noexcept;
+
+template <typename T>
+[[nodiscard]] f64 norm(
+    const SparseMatrix<T>& A, NormKind kind, f64 p = 2.0, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> permute_sym(
+    const SparseMatrix<T>& A, ArrayRef<i64> perm, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> row_equilibrate(
+    const SparseMatrix<T>& A, SparseMatrix<f64>& D_out, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> slice_leading(
+    const SparseMatrix<T>& A, usize max_rows, usize max_cols, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<T> perm_matrix(
+    usize n, ArrayRef<i64> perm, bool rows_are_perm, Allocator* alloc = nullptr);
 
 template <typename T>
 void sym_min_degree_order(const SparseMatrix<T>& A, Array<i64>& perm_out, Allocator* alloc = nullptr);
@@ -244,5 +399,9 @@ template <typename T>
 template <typename T>
 [[nodiscard]] Result<IluResult<T>> ilu(
     const SparseMatrix<T>& A, const IluOptions& opts = {}, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] Result<SparseMatrix<T>> ichol(
+    const SparseMatrix<T>& A, const IcholOptions& opts = {}, Allocator* alloc = nullptr);
 
 } // namespace keel::sparse
