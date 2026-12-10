@@ -51,6 +51,57 @@ struct QrResult {
     SparseMatrix<T> R;
 };
 
+enum class SymbfactKind : u8 {
+    SymUpper = 0,
+    SymLower = 1,
+    Col = 2,
+    Row = 3,
+};
+
+struct SymbfactResult {
+    Array<i64> count;
+    usize height = 0;
+    Array<i64> parent;
+    Array<i64> post;
+    SparseMatrix<f64> R;
+};
+
+struct DmpermResult {
+    Array<i64> row_match;
+    Array<i64> p;
+    Array<i64> q;
+    Array<i64> r;
+    Array<i64> s;
+    usize sprank = 0;
+};
+
+enum class IluType : u8 {
+    NoFill = 0,
+    Crout = 1,
+    Ilutp = 2,
+};
+
+enum class MiluMode : u8 {
+    Off = 0,
+    Row = 1,
+    Col = 2,
+};
+
+struct IluOptions {
+    IluType type = IluType::NoFill;
+    f64 droptol = 0.0;
+    MiluMode milu = MiluMode::Off;
+    bool udiag = false;
+    f64 thresh = 1.0;
+};
+
+template <typename T>
+struct IluResult {
+    SparseMatrix<T> L;
+    SparseMatrix<T> U;
+    Array<i64> p;
+};
+
 // ── Construction & Conversion ────────────────────────────────────────────────
 
 template <typename T>
@@ -161,5 +212,37 @@ template <typename T>
 [[nodiscard]] Result<void> solve(
     const SparseMatrix<T>& A, const T* B, usize rhs_cols, usize ldb,
     T* X, usize ldx, Allocator* alloc = nullptr);
+
+// ── Graph, Ordering, Matching & Incomplete Factorizations ────────────────────
+
+template <typename T>
+void etree_sym(const SparseMatrix<T>& A, Array<i64>& parent_out, Allocator* alloc = nullptr);
+
+template <typename T>
+void etree_col(const SparseMatrix<T>& A, Array<i64>& parent_out, Allocator* alloc = nullptr);
+
+void etree_postorder(ArrayRef<i64> parent, Array<i64>& post_out, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] Result<SymbfactResult> symbfact(
+    const SparseMatrix<T>& A, SymbfactKind kind = SymbfactKind::SymUpper,
+    bool build_factor = false, Allocator* alloc = nullptr);
+
+template <typename T>
+void amd_order(const SparseMatrix<T>& A, Array<i64>& perm_out, Allocator* alloc = nullptr);
+
+template <typename T>
+void symamd_order(const SparseMatrix<T>& A, Array<i64>& perm_out, Allocator* alloc = nullptr);
+
+template <typename T>
+void colamd_order(const SparseMatrix<T>& A, Array<i64>& perm_out,
+                  i64 stats_out[20], Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] DmpermResult dmperm(const SparseMatrix<T>& A, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] Result<IluResult<T>> ilu(
+    const SparseMatrix<T>& A, const IluOptions& opts = {}, Allocator* alloc = nullptr);
 
 } // namespace keel::sparse

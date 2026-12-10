@@ -29,6 +29,8 @@ add_library(keel_sparse STATIC
     src/sparse_core.cpp
     src/sparse_ops.cpp
     src/sparse_factor.cpp
+    src/sparse_graph.cpp
+    src/sparse_ilu.cpp
 )
 add_library(keel::sparse ALIAS keel_sparse)
 

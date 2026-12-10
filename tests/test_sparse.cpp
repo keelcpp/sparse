@@ -138,5 +138,61 @@ int main() {
         check_true(keel::sqrt(qr_err) < 1e-13, "QR reconstruction < 1e-13", fails);
     }
 
+    // 5. etree, symbfact, amd/colamd/symamd, dmperm, ilu
+    {
+        i64 rows_s[6] = {0, 2, 1, 3, 0, 3};
+        i64 cols_s[6] = {0, 0, 1, 2, 3, 3};
+        f64 vals_s[6] = {4.0, 1.0, 3.0, 2.5, 0.5, 5.0};
+        auto A = keel::sparse::from_triplets<f64>(4, 4, {rows_s, 6}, {cols_s, 6}, {vals_s, 6});
+        check_true(A.is_ok(), "graph A ok", fails);
+
+        Array<i64> par, post;
+        keel::sparse::etree_col(*A, par);
+        keel::sparse::etree_postorder(keel::ArrayRef<i64>(par.data(), par.size()), post);
+        check_true(par.size() == 4 && post.size() == 4, "etree sizes", fails);
+
+        auto sf = keel::sparse::symbfact(*A, keel::sparse::SymbfactKind::Col, true);
+        check_true(sf.is_ok(), "symbfact col ok", fails);
+        usize sum_c = 0;
+        for (usize k = 0; k < sf->count.size(); ++k) sum_c += keel::as<usize>(sf->count[k]);
+        check_true(sum_c == sf->R.nnz(), "symbfact nnz(R) == sum(count)", fails);
+
+        Array<i64> perm;
+        i64 stats[20];
+        keel::sparse::amd_order(*A, perm);
+        check_true(perm.size() == 4, "amd_order size", fails);
+        keel::sparse::symamd_order(*A, perm);
+        check_true(perm.size() == 4, "symamd_order size", fails);
+        keel::sparse::colamd_order(*A, perm, stats);
+        check_true(perm.size() == 4 && stats[3] == 0, "colamd_order size/ok", fails);
+
+        auto dm = keel::sparse::dmperm(*A);
+        check_true(dm.sprank == 4 && dm.r.size() == dm.s.size(), "dmperm sprank==4", fails);
+        Array<f64> dA(16, 0.0);
+        keel::sparse::to_dense(*A, dA.data(), 4);
+        bool btri_ok = true;
+        const usize nb = dm.r.size() - 1;
+        for (usize k = 0; k < nb; ++k) {
+            for (i64 c = dm.s[k]; c < dm.s[k + 1]; ++c) {
+                for (i64 r = dm.r[k + 1]; r < 4; ++r) {
+                    const f64 v = dA[keel::as<usize>(dm.p[keel::as<usize>(r)])
+                                     + keel::as<usize>(dm.q[keel::as<usize>(c)]) * 4];
+                    if (v != 0.0) btri_ok = false;
+                }
+            }
+        }
+        check_true(btri_ok, "dmperm block upper triangular", fails);
+
+        auto spd = keel::sparse::add(*A, 1.0, keel::sparse::transpose(*A, false), 1.0);
+        check_true(spd.is_ok(), "spd ok", fails);
+        auto ilu0 = keel::sparse::ilu(*spd);
+        check_true(ilu0.is_ok(), "ilu0 ok", fails);
+        keel::sparse::IluOptions ilu_opts;
+        ilu_opts.type = keel::sparse::IluType::Ilutp;
+        ilu_opts.droptol = 1e-3;
+        auto ilutp = keel::sparse::ilu(*spd, ilu_opts);
+        check_true(ilutp.is_ok(), "ilutp ok", fails);
+    }
+
     return (fails == 0) ? 0 : 1;
 }

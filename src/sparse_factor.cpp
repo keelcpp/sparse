@@ -1075,6 +1075,7 @@ Result<void> solve(
 
 KEEL_SPARSE_INST_FAC(f64);
 KEEL_SPARSE_INST_FAC(c64);
+template void sym_min_degree_order<u8>(const SparseMatrix<u8>&, Array<i64>&, Allocator*);
 #undef KEEL_SPARSE_INST_FAC
 
 } // namespace keel::sparse
