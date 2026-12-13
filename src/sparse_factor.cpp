@@ -38,7 +38,7 @@ template <typename T>
     if constexpr (IsSame<T, c64>) {
         return v.imag();
     } else {
-        (void)v;
+        keel::unused(v);
         return 0.0;
     }
 }
@@ -139,15 +139,7 @@ void reach_dfs(
     usize head = 0;
     const usize sa = as<usize>(col_head[k]);
     const usize ea = as<usize>(col_head[k + 1]);
-    (void)sa;
-    (void)ea;
-    (void)G;
-    (void)pinv;
-    (void)mark;
-    (void)stack;
-    (void)stack2;
-    (void)xi;
-    (void)head;
+    keel::unused(sa, ea, G, pinv, mark, stack, stack2, xi, head);
 }
 
 } // namespace
@@ -172,7 +164,7 @@ template <typename T>
 bool is_skew_hermitian_or_symmetric(const SparseMatrix<T>& A, bool hermitian) noexcept {
     if (A.rows != A.cols) return false;
     if constexpr (IsSame<T, u8>) {
-        (void)hermitian;
+        keel::unused(hermitian);
         for (usize p = 0; p < A.values.size(); ++p) {
             if (A.values[p] != u8(0)) return false;
         }

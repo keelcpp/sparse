@@ -13,7 +13,7 @@ using keel::u8;
 using keel::usize;
 
 void check_true(bool cond, const char* msg, keel::i32& fails) {
-    (void)msg;
+    keel::unused(msg);
     if (!cond) {
         ++fails;
     }

@@ -20,7 +20,7 @@ template <typename T>
     if constexpr (IsSame<T, c64>) {
         return do_conj ? keel::conj(v) : v;
     } else {
-        (void)do_conj;
+        keel::unused(do_conj);
         return v;
     }
 }
@@ -50,7 +50,7 @@ template <typename T>
     } else if constexpr (IsSame<T, f64>) {
         return keel::is_finite(v);
     } else {
-        (void)v;
+        keel::unused(v);
         return true;
     }
 }
@@ -76,7 +76,7 @@ template <typename T>
 template <typename T>
 [[nodiscard]] f64 imag_part_val(const T& v) noexcept {
     if constexpr (IsSame<T, c64>) return v.imag();
-    else { (void)v; return 0.0; }
+    else { keel::unused(v); return 0.0; }
 }
 
 template <typename T>
