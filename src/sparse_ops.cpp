@@ -1291,6 +1291,457 @@ SparseMatrix<T> reduce_prod(const SparseMatrix<T>& A, i32 dim, Allocator* alloc)
     return clone_sparse_with_alloc(A, alloc);
 }
 
+namespace {
+
+template <typename T>
+[[nodiscard]] inline bool sp_is_nan(const T& v) noexcept {
+    if constexpr (IsSame<T, f64>) {
+        return keel::is_nan(v);
+    } else if constexpr (IsSame<T, c64>) {
+        return keel::is_nan(v.real()) || keel::is_nan(v.imag());
+    } else {
+        keel::unused(v);
+        return false;
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T sp_nan_val() noexcept {
+    if constexpr (IsSame<T, f64>) {
+        return kNaN;
+    } else if constexpr (IsSame<T, c64>) {
+        return c64(kNaN, 0.0);
+    } else {
+        return T(0);
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline bool sp_minmax_better(const T& v, const T& best, bool is_max, u8 cmp_mode,
+                                           bool use_real_cplx) noexcept {
+    if constexpr (IsSame<T, f64>) {
+        if (cmp_mode == u8(2)) {
+            const f64 av = keel::abs(v);
+            const f64 ab = keel::abs(best);
+            if (av != ab) return is_max ? (av > ab) : (av < ab);
+        }
+        return is_max ? (v > best) : (v < best);
+    } else if constexpr (IsSame<T, c64>) {
+        if (use_real_cplx) {
+            if (v.real() != best.real()) return is_max ? (v.real() > best.real()) : (v.real() < best.real());
+            return is_max ? (v.imag() > best.imag()) : (v.imag() < best.imag());
+        }
+        const f64 ma = v.real() * v.real() + v.imag() * v.imag();
+        const f64 mb = best.real() * best.real() + best.imag() * best.imag();
+        if (ma != mb) return is_max ? (ma > mb) : (ma < mb);
+        const f64 aa = keel::atan2(v.imag(), v.real());
+        const f64 ab = keel::atan2(best.imag(), best.real());
+        return is_max ? (aa > ab) : (aa < ab);
+    } else {
+        keel::unused(cmp_mode, use_real_cplx);
+        return is_max ? (v > best) : (v < best);
+    }
+}
+
+template <typename T>
+[[nodiscard]] bool sp_resolve_complex_real(const SparseMatrix<T>& A, bool omit_nan, u8 cmp_mode) noexcept {
+    if constexpr (!IsSame<T, c64>) {
+        keel::unused(A, omit_nan, cmp_mode);
+        return true;
+    } else {
+        if (cmp_mode == u8(1)) return true;
+        if (cmp_mode == u8(2)) return false;
+        for (usize p = 0; p < A.values.size(); ++p) {
+            if (omit_nan && sp_is_nan(A.values[p])) continue;
+            if (A.values[p].imag() != 0.0) return false;
+        }
+        return true;
+    }
+}
+
+template <typename T>
+void sp_combine_zero(bool has_best, T& best, usize& best_idx, usize zero_idx,
+                     bool is_max, u8 cmp_mode, bool use_real_cplx) noexcept {
+    const T z(0);
+    if (!has_best) {
+        best = z;
+        best_idx = zero_idx;
+        return;
+    }
+    if (sp_minmax_better(z, best, is_max, cmp_mode, use_real_cplx)) {
+        best = z;
+        best_idx = zero_idx;
+    } else if (!sp_minmax_better(best, z, is_max, cmp_mode, use_real_cplx) && zero_idx < best_idx) {
+        best = z;
+        best_idx = zero_idx;
+    }
+}
+
+} // namespace
+
+template <typename T>
+SparseMatrix<T> reduce_minmax(const SparseMatrix<T>& A, i32 dim, bool is_max, bool omit_nan,
+                              u8 cmp_mode, Array<f64>* out_idx_1based, Allocator* alloc) {
+    const usize m = A.rows;
+    const usize n = A.cols;
+    if (dim == 0) dim = (m == 1 && n > 1) ? 2 : 1;
+    const bool use_real = sp_resolve_complex_real(A, omit_nan, cmp_mode);
+
+    if (dim == -1) {
+        if (m == 0 || n == 0) {
+            if (out_idx_1based) out_idx_1based->resize(0);
+            return SparseMatrix<T>(0, 0, alloc);
+        }
+        SparseMatrix<T> out(1, 1, alloc);
+        bool has_best = false;
+        T best(0);
+        usize best_idx = 0;
+        bool seen_nan = false;
+        usize first_zero = Limits<usize>::kMax;
+        for (usize j = 0; j < n && !seen_nan; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            usize expect_r = 0;
+            for (usize p = sa; p < ea; ++p) {
+                const usize r = as<usize>(A.row_idx[p]);
+                if (first_zero == Limits<usize>::kMax && r > expect_r) {
+                    first_zero = j * m + expect_r;
+                }
+                expect_r = r + 1;
+                const T v = A.values[p];
+                const usize lin = j * m + r;
+                if (sp_is_nan(v)) {
+                    if (!omit_nan) {
+                        best = v;
+                        best_idx = lin;
+                        has_best = true;
+                        seen_nan = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (!has_best || sp_minmax_better(v, best, is_max, cmp_mode, use_real)) {
+                    best = v;
+                    best_idx = lin;
+                    has_best = true;
+                }
+            }
+            if (!seen_nan && first_zero == Limits<usize>::kMax && expect_r < m) {
+                first_zero = j * m + expect_r;
+            }
+        }
+        if (!seen_nan) {
+            if (first_zero != Limits<usize>::kMax) {
+                sp_combine_zero(has_best, best, best_idx, first_zero, is_max, cmp_mode, use_real);
+                has_best = true;
+            } else if (!has_best) {
+                best = sp_nan_val<T>();
+                best_idx = 0;
+                has_best = true;
+            }
+        }
+        if (out_idx_1based) {
+            out_idx_1based->resize(1);
+            (*out_idx_1based)[0] = keel::index_0_to_1_f64(best_idx);
+        }
+        if (has_best && !is_zero_val(best)) {
+            out.row_idx.push_back(i64(0));
+            out.values.push_back(best);
+            out.col_ptr[1] = i64(1);
+        }
+        return out;
+    }
+
+    if (dim == 1) {
+        if (m == 0) {
+            if (out_idx_1based) out_idx_1based->resize(0);
+            return SparseMatrix<T>(0, n, alloc);
+        }
+        SparseMatrix<T> out(1, n, alloc);
+        if (out_idx_1based) out_idx_1based->resize(n);
+        out.row_idx.reserve(n);
+        out.values.reserve(n);
+        out.col_ptr[0] = i64(0);
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            bool has_best = false;
+            T best(0);
+            usize best_r = 0;
+            bool seen_nan = false;
+            usize first_zero = Limits<usize>::kMax;
+            usize expect_r = 0;
+            for (usize p = sa; p < ea; ++p) {
+                const usize r = as<usize>(A.row_idx[p]);
+                if (first_zero == Limits<usize>::kMax && r > expect_r) first_zero = expect_r;
+                expect_r = r + 1;
+                const T v = A.values[p];
+                if (sp_is_nan(v)) {
+                    if (!omit_nan) {
+                        best = v;
+                        best_r = r;
+                        has_best = true;
+                        seen_nan = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (!has_best || sp_minmax_better(v, best, is_max, cmp_mode, use_real)) {
+                    best = v;
+                    best_r = r;
+                    has_best = true;
+                }
+            }
+            if (!seen_nan) {
+                if (first_zero == Limits<usize>::kMax && expect_r < m) first_zero = expect_r;
+                if (first_zero != Limits<usize>::kMax) {
+                    sp_combine_zero(has_best, best, best_r, first_zero, is_max, cmp_mode, use_real);
+                    has_best = true;
+                } else if (!has_best) {
+                    best = sp_nan_val<T>();
+                    best_r = 0;
+                    has_best = true;
+                }
+            }
+            if (out_idx_1based) (*out_idx_1based)[j] = keel::index_0_to_1_f64(best_r);
+            if (has_best && !is_zero_val(best)) {
+                out.row_idx.push_back(i64(0));
+                out.values.push_back(best);
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+        return out;
+    }
+
+    if (dim == 2) {
+        if (n == 0) {
+            if (out_idx_1based) out_idx_1based->resize(0);
+            return SparseMatrix<T>(m, 0, alloc);
+        }
+        SparseMatrix<T> out(m, 1, alloc);
+        if (out_idx_1based) out_idx_1based->resize(m);
+        if (m == 0) return out;
+
+        ArenaTemp scratch = get_scratch(alloc);
+        Allocator* salloc = scratch.allocator();
+        Array<T> row_best(m, T(0), salloc);
+        Array<usize> row_idx(m, usize(0), salloc);
+        Array<u8> row_has(m, u8(0), salloc);
+        Array<u8> row_nan(m, u8(0), salloc);
+        Array<usize> row_next_col(m, usize(0), salloc);
+
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                const usize r = as<usize>(A.row_idx[p]);
+                if (row_next_col[r] == j) row_next_col[r] = j + 1;
+                if (row_nan[r] != u8(0)) continue;
+                const T v = A.values[p];
+                if (sp_is_nan(v)) {
+                    if (!omit_nan) {
+                        row_best[r] = v;
+                        row_idx[r] = j;
+                        row_has[r] = u8(1);
+                        row_nan[r] = u8(1);
+                    }
+                    continue;
+                }
+                if (row_has[r] == u8(0) || sp_minmax_better(v, row_best[r], is_max, cmp_mode, use_real)) {
+                    row_best[r] = v;
+                    row_idx[r] = j;
+                    row_has[r] = u8(1);
+                }
+            }
+        }
+        out.row_idx.reserve(m);
+        out.values.reserve(m);
+        for (usize i = 0; i < m; ++i) {
+            if (row_nan[i] == u8(0)) {
+                if (row_next_col[i] < n) {
+                    bool has_b = (row_has[i] != u8(0));
+                    sp_combine_zero(has_b, row_best[i], row_idx[i], row_next_col[i],
+                                    is_max, cmp_mode, use_real);
+                    row_has[i] = u8(1);
+                } else if (row_has[i] == u8(0)) {
+                    row_best[i] = sp_nan_val<T>();
+                    row_idx[i] = 0;
+                    row_has[i] = u8(1);
+                }
+            }
+            if (out_idx_1based) (*out_idx_1based)[i] = keel::index_0_to_1_f64(row_idx[i]);
+            if (row_has[i] != u8(0) && !is_zero_val(row_best[i])) {
+                out.row_idx.push_back(as<i64>(i));
+                out.values.push_back(row_best[i]);
+            }
+        }
+        out.col_ptr[1] = as<i64>(out.values.size());
+        return out;
+    }
+
+    if (out_idx_1based) {
+        out_idx_1based->resize(m * n);
+        for (usize k = 0; k < m * n; ++k) (*out_idx_1based)[k] = 1.0;
+    }
+    return clone_sparse_with_alloc(A, alloc);
+}
+
+template <typename T>
+SparseMatrix<u8> reduce_any_all(const SparseMatrix<T>& A, i32 dim, bool is_any, Allocator* alloc) {
+    const usize m = A.rows;
+    const usize n = A.cols;
+    if (dim == 0) dim = (m == 1 && n > 1) ? 2 : 1;
+
+    auto nz_non_nan = [](const T& v) noexcept -> bool {
+        if constexpr (IsSame<T, u8>) {
+            return v != u8(0);
+        } else {
+            return !sp_is_nan(v) && !is_zero_val(v);
+        }
+    };
+
+    if (dim == -1) {
+        SparseMatrix<u8> out(1, 1, alloc);
+        if (is_any) {
+            for (usize p = 0; p < A.values.size(); ++p) {
+                if (nz_non_nan(A.values[p])) {
+                    out.row_idx.push_back(i64(0));
+                    out.values.push_back(u8(1));
+                    out.col_ptr[1] = i64(1);
+                    return out;
+                }
+            }
+            return out;
+        }
+        if (m == 0 || n == 0) {
+            out.row_idx.push_back(i64(0));
+            out.values.push_back(u8(1));
+            out.col_ptr[1] = i64(1);
+            return out;
+        }
+        bool ok = true;
+        for (usize j = 0; j < n && ok; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            if (ea - sa < m) {
+                ok = false;
+                break;
+            }
+            for (usize p = sa; p < ea; ++p) {
+                if (!sp_is_nan(A.values[p]) && is_zero_val(A.values[p])) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            out.row_idx.push_back(i64(0));
+            out.values.push_back(u8(1));
+            out.col_ptr[1] = i64(1);
+        }
+        return out;
+    }
+
+    if (dim == 1) {
+        SparseMatrix<u8> out(1, n, alloc);
+        out.row_idx.reserve(n);
+        out.values.reserve(n);
+        out.col_ptr[0] = i64(0);
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            bool res = !is_any;
+            if (is_any) {
+                for (usize p = sa; p < ea; ++p) {
+                    if (nz_non_nan(A.values[p])) {
+                        res = true;
+                        break;
+                    }
+                }
+            } else if (m > 0) {
+                if (ea - sa < m) {
+                    res = false;
+                } else {
+                    for (usize p = sa; p < ea; ++p) {
+                        if (!sp_is_nan(A.values[p]) && is_zero_val(A.values[p])) {
+                            res = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (res) {
+                out.row_idx.push_back(i64(0));
+                out.values.push_back(u8(1));
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+        return out;
+    }
+
+    if (dim == 2) {
+        SparseMatrix<u8> out(m, 1, alloc);
+        if (m == 0) return out;
+        ArenaTemp scratch = get_scratch(alloc);
+        Allocator* salloc = scratch.allocator();
+        if (is_any) {
+            Array<u8> row_flag(m, u8(0), salloc);
+            for (usize p = 0; p < A.values.size(); ++p) {
+                if (nz_non_nan(A.values[p])) row_flag[as<usize>(A.row_idx[p])] = u8(1);
+            }
+            for (usize i = 0; i < m; ++i) {
+                if (row_flag[i] != u8(0)) {
+                    out.row_idx.push_back(as<i64>(i));
+                    out.values.push_back(u8(1));
+                }
+            }
+        } else {
+            Array<usize> row_cnt(m, usize(0), salloc);
+            Array<u8> row_zero(m, u8(0), salloc);
+            for (usize p = 0; p < A.values.size(); ++p) {
+                const usize r = as<usize>(A.row_idx[p]);
+                ++row_cnt[r];
+                if (!sp_is_nan(A.values[p]) && is_zero_val(A.values[p])) row_zero[r] = u8(1);
+            }
+            for (usize i = 0; i < m; ++i) {
+                if (row_cnt[i] == n && row_zero[i] == u8(0)) {
+                    out.row_idx.push_back(as<i64>(i));
+                    out.values.push_back(u8(1));
+                }
+            }
+        }
+        out.col_ptr[1] = as<i64>(out.values.size());
+        return out;
+    }
+
+    SparseMatrix<u8> out(m, n, alloc);
+    out.col_ptr = Array<i64>(A.col_ptr.as_ref(), alloc);
+    for (usize p = 0; p < A.values.size(); ++p) {
+        if (nz_non_nan(A.values[p])) {
+            out.row_idx.push_back(A.row_idx[p]);
+            out.values.push_back(u8(1));
+        }
+    }
+    if (out.values.size() < A.values.size()) {
+        // Recompute col_ptr cleanly if NaNs were dropped
+        out.row_idx.clear();
+        out.values.clear();
+        out.col_ptr[0] = i64(0);
+        for (usize j = 0; j < n; ++j) {
+            const usize sa = as<usize>(A.col_ptr[j]);
+            const usize ea = as<usize>(A.col_ptr[j + 1]);
+            for (usize p = sa; p < ea; ++p) {
+                if (nz_non_nan(A.values[p])) {
+                    out.row_idx.push_back(A.row_idx[p]);
+                    out.values.push_back(u8(1));
+                }
+            }
+            out.col_ptr[j + 1] = as<i64>(out.values.size());
+        }
+    }
+    return out;
+}
+
 #define KEEL_SPARSE_INST_OPS(T) \
     template SparseMatrix<T> transpose<T>(const SparseMatrix<T>&, bool, Allocator*); \
     template SparseMatrix<T> scale<T>(const SparseMatrix<T>&, T, Allocator*); \
@@ -1309,7 +1760,9 @@ SparseMatrix<T> reduce_prod(const SparseMatrix<T>& A, i32 dim, Allocator* alloc)
     template SparseMatrix<T> repmat<T>(const SparseMatrix<T>&, usize, usize, Allocator*); \
     template SparseMatrix<T> circshift<T>(const SparseMatrix<T>&, i64, i64, Allocator*); \
     template SparseMatrix<T> repelem<T>(const SparseMatrix<T>&, ArrayRef<usize>, ArrayRef<usize>, Allocator*); \
-    template SparseMatrix<f64> unary_map_real<T>(const SparseMatrix<T>&, UnaryOp, Allocator*)
+    template SparseMatrix<f64> unary_map_real<T>(const SparseMatrix<T>&, UnaryOp, Allocator*); \
+    template SparseMatrix<T> reduce_minmax<T>(const SparseMatrix<T>&, i32, bool, bool, u8, Array<f64>*, Allocator*); \
+    template SparseMatrix<u8> reduce_any_all<T>(const SparseMatrix<T>&, i32, bool, Allocator*)
 
 KEEL_SPARSE_INST_OPS(f64);
 KEEL_SPARSE_INST_OPS(c64);

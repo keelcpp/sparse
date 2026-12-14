@@ -284,6 +284,15 @@ template <typename T>
     const SparseMatrix<T>& A, i32 dim, Allocator* alloc = nullptr);
 
 template <typename T>
+[[nodiscard]] SparseMatrix<T> reduce_minmax(
+    const SparseMatrix<T>& A, i32 dim, bool is_max, bool omit_nan,
+    u8 cmp_mode = 0, Array<f64>* out_idx_1based = nullptr, Allocator* alloc = nullptr);
+
+template <typename T>
+[[nodiscard]] SparseMatrix<u8> reduce_any_all(
+    const SparseMatrix<T>& A, i32 dim, bool is_any, Allocator* alloc = nullptr);
+
+template <typename T>
 [[nodiscard]] SparseMatrix<T> kron(
     const SparseMatrix<T>& A, const SparseMatrix<T>& B, Allocator* alloc = nullptr);
 
